@@ -400,6 +400,11 @@ def render_digest_rich(
                 meta_parts.append(s.bold_yellow(f"★ {stars:,}"))
             if period:
                 meta_parts.append(s.green(f"▲ {period}"))
+            hn_pts = rec.get("hn_points")
+            if isinstance(hn_pts, int) and hn_pts > 0:
+                hn_txt = f"▲ {hn_pts} pts HN"
+                hn_url = str(rec.get("hn_url") or "")
+                meta_parts.append(s.link(s.bold_yellow(hn_txt), hn_url) if hn_url else s.bold_yellow(hn_txt))
             if matched:
                 meta_parts.append(s.dim("matches ") + " ".join(s.magenta(m) for m in matched))
             meta_line = f"  {s.dim('·')}  ".join(meta_parts)
@@ -439,6 +444,24 @@ def render_digest_rich(
 
             out.extend(_box_lines("", card_rows, w, s, border_color=border_col))
             out.append("")
+
+    releases = [r for r in (digest.get("releases") or []) if isinstance(r, dict)]
+    if releases:
+        out.append(_section_header("Release Radar", f"({len(releases)} recent)", w, s))
+        out.append("")
+        for rel in releases[:8]:
+            rname = str(rel.get("full_name") or "")
+            tag = str(rel.get("tag") or "")
+            pub = str(rel.get("published_at") or "")
+            rurl = str(rel.get("url") or "")
+            rsum = str(rel.get("summary") or "").strip()
+            out.append(
+                f"  {s.bold_green('✦')} {s.link(s.bold_cyan(f'{rname} {tag}'), rurl)}  {s.dim(pub)}"
+            )
+            if rsum:
+                for line in _wrap_paragraphs(rsum, w, "      ", s):
+                    out.append(s.dim(line) if not color else line)
+        out.append("")
 
     # Outbound privacy audit
     out.append(_section_header("Outbound GitHub Queries", "privacy audit", w, s))

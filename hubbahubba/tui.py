@@ -31,6 +31,7 @@ import tty as term_tty
 import webbrowser
 
 from .config import Config
+from .github import GitHubClient, clean_readme_excerpt
 from .state import StateStore
 from .tty import INLINE_CODE_RE, strip_ansi, visible_len
 
@@ -253,17 +254,29 @@ def animated_fit_bar(score: object, fill_progress: float, theme: dict[str, objec
     return "".join(segments) + " " + paint(f"{clamped}/10", fg=score_col, bold=True)
 
 
+DISMISS_REASONS: dict[str, str] = {
+    "1": "thin wrapper / hype",
+    "2": "already know / use",
+    "3": "wrong stack / language",
+    "4": "not relevant to current work",
+}
+
+
 @dataclass
 class TUIState:
     digests: list[tuple[str, dict[str, object]]]
     digest_idx: int = 0
     selected_idx: int = 0
     filter_idx: int = 0
-    view_mode: str = "carousel"  # "carousel" | "split" | "profile"
+    view_mode: str = "carousel"  # "carousel" | "split" | "profile" | "inspect"
+    prev_view_mode: str = "carousel"
     show_help: bool = False
     saved_repos: set[str] = field(default_factory=set)
+    starred_repos: set[str] = field(default_factory=set)
     dismissed_repos: set[str] = field(default_factory=set)
     undo_stack: list[str] = field(default_factory=list)
+    inspect_cache: dict[str, dict[str, object]] = field(default_factory=dict)
+    dismiss_prompt_repo: str | None = None
     toast_text: str = ""
     toast_color: RGB = (56, 189, 248)
     toast_until: float = 0.0
@@ -400,10 +413,12 @@ def _render_card_lines(
         styled_name = paint(full_name, fg=(248, 250, 252), bold=True)
     linked_name = osc8_link(styled_name, url) if not muted else styled_name
     bucket_pill = paint(f" {bucket_label} ", fg=pill_fg, bg=pill_bg, bold=True)
+    starred = full_name.lower() in state.starred_repos
     saved_pill = (" " + paint(" ★ SAVED ", fg=(9, 13, 18), bg=(250, 204, 21), bold=True)) if saved else ""
+    starred_pill = (" " + paint(" ★ GH ", fg=(9, 13, 18), bg=(251, 146, 60), bold=True)) if starred else ""
     meter = "" if muted else animated_fit_bar(rec.get("fit_score"), fill_progress, theme)
 
-    title_left = f"{num_badge}  {linked_name}  {bucket_pill}{saved_pill}"
+    title_left = f"{num_badge}  {linked_name}  {bucket_pill}{saved_pill}{starred_pill}"
     gap = inner - visible_len(title_left) - visible_len(meter)
     if gap >= 2 and meter:
         body.append(f"{title_left}{' ' * gap}{meter}")
@@ -420,6 +435,11 @@ def _render_card_lines(
         meta_parts.append(paint(f"★ {stars:,}", fg=(250, 204, 21), bold=True))
     if period:
         meta_parts.append(paint(f"▲ {period}", fg=(74, 222, 128), bold=True))
+    hn_pts = rec.get("hn_points")
+    if isinstance(hn_pts, int) and hn_pts > 0:
+        hn_lbl = paint(f"▲ {hn_pts} pts HN", fg=(251, 146, 60), bold=True)
+        hn_url = str(rec.get("hn_url") or "")
+        meta_parts.append(osc8_link(hn_lbl, hn_url) if (hn_url and not muted) else hn_lbl)
     if topics:
         topic_str = " ".join(paint(f"#{t}", fg=(148, 163, 184)) for t in topics[:4])
         meta_parts.append(topic_str)
@@ -557,6 +577,7 @@ def _render_top_bar(state: TUIState, width: int) -> list[str]:
     tabs = [
         ("carousel", "Deck"),
         ("split", "Split"),
+        ("inspect", "Inspect"),
         ("profile", "Profile"),
     ]
     tab_pieces: list[str] = []
@@ -601,18 +622,31 @@ def _render_top_bar(state: TUIState, width: int) -> list[str]:
 
 def _render_footer(state: TUIState, width: int, now: float) -> list[str]:
     rule = gradient_rule(width, (51, 65, 85), (30, 41, 59), ch="─", shimmer=False)
+    if state.dismiss_prompt_repo:
+        prompt = (
+            paint(f"  Dismiss {state.dismiss_prompt_repo}: ", fg=(248, 113, 113), bold=True)
+            + paint("[1]", fg=(56, 189, 248), bold=True) + paint(" hype  ", fg=(203, 213, 225))
+            + paint("[2]", fg=(56, 189, 248), bold=True) + paint(" know  ", fg=(203, 213, 225))
+            + paint("[3]", fg=(56, 189, 248), bold=True) + paint(" stack  ", fg=(203, 213, 225))
+            + paint("[4]", fg=(56, 189, 248), bold=True) + paint(" irrelevant  ", fg=(203, 213, 225))
+            + paint("[↵]", fg=(56, 189, 248), bold=True) + paint(" none  ", fg=(148, 163, 184))
+            + paint("[Esc]", fg=(148, 163, 184), bold=True) + paint(" cancel", fg=(100, 116, 139))
+        )
+        return [rule, pad_to(slice_ansi_line(prompt, 0, width), width)]
+
     if state.toast_text and now < state.toast_until:
         toast = paint(f"  ✦ {state.toast_text}", fg=state.toast_color, bold=True)
-        return [rule, pad_to(toast, width)]
+        return [rule, pad_to(slice_ansi_line(toast, 0, width), width)]
 
     keys = [
         ("←/→", "card"),
-        ("1-9", "jump"),
         ("↵/o", "open"),
+        ("r", "inspect"),
+        ("*", "star"),
         ("s", "save"),
-        ("x", "dismiss"),
+        ("e", "eval"),
+        ("x/d", "hide"),
         ("u", "undo"),
-        ("c", "copy"),
         ("v", "view"),
         ("f", "filter"),
         ("p", "profile"),
@@ -1126,6 +1160,22 @@ def _render_profile_body(state: TUIState, width: int, height: int) -> list[str]:
                 lines.append(pad + "      " + paint(ln, fg=(148, 163, 184)))
         lines.append("")
 
+    releases = [r for r in (digest.get("releases") or []) if isinstance(r, dict)]
+    if releases:
+        lines.append(pad + paint("RELEASE RADAR (SAVED & WATCHED REPOS)", fg=(250, 204, 21), bold=True))
+        for rel in releases[:8]:
+            rname = str(rel.get("full_name") or "")
+            tag = str(rel.get("tag") or "")
+            pub = str(rel.get("published_at") or "")
+            rurl = str(rel.get("url") or "")
+            rsum = str(rel.get("summary") or "").strip()
+            linked = osc8_link(paint(f"{rname} {tag}", fg=(103, 232, 249), bold=True), rurl)
+            lines.append(pad + paint("  ✦ ", fg=(74, 222, 128)) + linked + paint(f"  ({pub})", fg=(100, 116, 139)))
+            if rsum:
+                for ln in textwrap.wrap(rsum, width=max(20, inner - 6))[:2]:
+                    lines.append(pad + "      " + paint(ln, fg=(148, 163, 184)))
+        lines.append("")
+
     lines.append(pad + paint("OUTBOUND GITHUB QUERIES (PRIVACY AUDIT)", fg=(192, 132, 252), bold=True))
     for q in queries:
         if isinstance(q, dict):
@@ -1141,22 +1191,155 @@ def _render_profile_body(state: TUIState, width: int, height: int) -> list[str]:
     return visible[:height]
 
 
+def _render_inspect_body(state: TUIState, width: int, height: int) -> list[str]:
+    """Live Repo Inspector drawer showing file tree, release/health stats, and full README."""
+    rec = state.current_rec()
+    if rec is None:
+        return [" " * width] * height
+
+    full_name = str(rec.get("full_name") or "")
+    url = str(rec.get("url") or f"https://github.com/{full_name}")
+    details = state.inspect_cache.get(full_name.lower()) or {}
+
+    inner = min(96, width - 4)
+    left_pad = " " * max(2, (width - inner) // 2)
+    lines: list[str] = [""]
+
+    title = paint("REPO INSPECTOR  ", fg=(56, 189, 248), bold=True) + osc8_link(
+        paint(full_name, fg=(248, 250, 252), bold=True), url
+    )
+    hint = paint("j/k scroll  ·  r/Esc back", fg=(100, 116, 139))
+    gap = inner - visible_len(title) - visible_len(hint)
+    lines.append(left_pad + (f"{title}{' ' * gap}{hint}" if gap >= 2 else title))
+    lines.append(left_pad + gradient_rule(inner, (56, 189, 248), (129, 140, 248), ch="─", shimmer=False))
+
+    lang = str(details.get("language") or rec.get("language") or "—")
+    stars = details.get("stars") or rec.get("stars") or 0
+    forks = details.get("forks") or 0
+    issues = details.get("open_issues") or 0
+    lic = str(details.get("license_name") or "—")
+    pushed = str(details.get("pushed_at") or "—")
+    rel = details.get("latest_release")
+
+    meta_parts = [
+        paint(f"● {lang}", fg=(56, 189, 248), bold=True),
+        paint(f"★ {int(stars):,}", fg=(250, 204, 21), bold=True),
+        paint(f"forks {int(forks):,}", fg=(148, 163, 184)),
+        paint(f"issues {int(issues):,}", fg=(148, 163, 184)),
+        paint(f"license {lic}", fg=(148, 163, 184)),
+        paint(f"pushed {pushed}", fg=(74, 222, 128)),
+    ]
+    if isinstance(rel, dict) and rel.get("tag"):
+        meta_parts.append(paint(f"release {rel['tag']} ({rel.get('published_at', '')})", fg=(192, 132, 252), bold=True))
+
+    sep_dot = paint("  ·  ", fg=(71, 85, 105))
+    cur = meta_parts[0]
+    for part in meta_parts[1:]:
+        if visible_len(cur) + visible_len(sep_dot) + visible_len(part) <= inner:
+            cur += sep_dot + part
+        else:
+            lines.append(left_pad + cur)
+            cur = part
+    lines.append(left_pad + cur)
+    lines.append("")
+
+    tree = details.get("tree") if isinstance(details.get("tree"), list) else []
+    if tree:
+        lines.append(left_pad + paint("TOP-LEVEL FILES", fg=(148, 163, 184), bold=True))
+        cols_n = 3 if inner >= 78 else 2
+        col_w = inner // cols_n
+        row_buf: list[str] = []
+        for entry in tree:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "")
+            is_dir = entry.get("type") == "dir"
+            icon = paint("▸ ", fg=(56, 189, 248)) if is_dir else paint("· ", fg=(100, 116, 139))
+            label = paint(truncate_plain(name + ("/" if is_dir else ""), col_w - 4), fg=(226, 232, 240) if is_dir else (148, 163, 184), bold=is_dir)
+            row_buf.append(pad_to(icon + label, col_w))
+            if len(row_buf) == cols_n:
+                lines.append(left_pad + "".join(row_buf))
+                row_buf = []
+        if row_buf:
+            lines.append(left_pad + "".join(row_buf))
+        lines.append("")
+
+    readme_raw = str(details.get("readme") or "")
+    lines.append(left_pad + paint("README", fg=(52, 211, 153), bold=True))
+    if readme_raw:
+        # Clean markdown lightly while preserving headings and paragraph structure
+        for raw_line in readme_raw.splitlines()[:220]:
+            stripped = raw_line.strip()
+            if stripped.startswith("[![") or stripped.startswith("![") or stripped.startswith("<img"):
+                continue
+            if stripped.startswith("#"):
+                heading = stripped.lstrip("#").strip()
+                if heading:
+                    lines.append("")
+                    lines.append(left_pad + paint(truncate_plain(heading, inner), fg=(248, 250, 252), bold=True))
+                continue
+            cleaned = re.sub(r"<[^>]+>", " ", stripped)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            if not cleaned:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                continue
+            for wrapped in textwrap.wrap(cleaned, width=inner):
+                lines.append(left_pad + highlight_inline_code(wrapped, base_fg=(203, 213, 225)))
+    else:
+        fallback = str(rec.get("description") or "No README available.")
+        lines.append(left_pad + paint(fallback, fg=(148, 163, 184)))
+
+    scroll = max(0, min(state.card_scroll, max(0, len(lines) - height)))
+    visible = [pad_to(slice_ansi_line(ln, 0, width), width) for ln in lines[scroll : scroll + height]]
+    while len(visible) < height:
+        visible.append(" " * width)
+    return visible[:height]
+
+
+def build_eval_prompt(rec: dict[str, object], state: TUIState) -> str:
+    """Build a ready-to-paste evaluation prompt comparing this repo against the user's matched problems."""
+    full_name = str(rec.get("full_name") or "")
+    url = str(rec.get("url") or f"https://github.com/{full_name}")
+    matched_lines: list[str] = []
+    for mid in rec.get("matched_ids") or []:
+        if isinstance(mid, str):
+            resolved = state.lookup_profile_item(mid)
+            if resolved:
+                matched_lines.append(f"- ({mid}) {resolved[1]}")
+    matched_block = "\n".join(matched_lines) if matched_lines else "- General fit for recent work"
+    why = str(rec.get("why_it_helps") or "").strip()
+    try_next = str(rec.get("how_to_try") or "").strip()
+    return (
+        f"Evaluate {full_name} ({url}) for my codebase.\n\n"
+        f"Quick shallow clone:\n  git clone --depth 1 {url} /tmp/eval-{full_name.split('/')[-1]}\n\n"
+        f"Problems / interests to check it against:\n{matched_block}\n\n"
+        f"Why it was flagged:\n{why}\n\n"
+        f"Suggested starting point:\n{try_next or 'Inspect README and core implementation.'}\n\n"
+        "Give me a blunt verdict: adopt, borrow a pattern, or skip — with concrete file:line evidence."
+    )
+
+
 def _overlay_help(rows: list[str], width: int, height: int) -> list[str]:
-    box_w = min(64, width - 4)
+    box_w = min(68, width - 4)
     entries = [
         ("← / →  or  h / l  or  Tab", "Slide to previous / next card"),
         ("1 - 9", "Jump directly to card #"),
-        ("↑ / ↓  or  j / k", "Scroll card / list"),
+        ("↑ / ↓  or  j / k", "Scroll card / inspector / list"),
         ("Enter  or  o", "Open repository in browser"),
+        ("n", "Open Hacker News thread (when present)"),
+        ("r", "Live Repo Inspector (README, file tree, release)"),
+        ("*", "Star repository directly on GitHub"),
+        ("e", "Copy agent evaluation brief (+ shallow clone)"),
         ("s", "Save / bookmark repository"),
-        ("x  or  d", "Dismiss repository permanently"),
-        ("u", "Undo last dismissal in session"),
+        ("x  /  d", "Instant dismiss  /  dismiss with reason"),
+        ("u", "Undo last dismissal"),
         ("c", "Copy repository URL to clipboard"),
         ("v", "Toggle Carousel Deck ↔ Split List"),
         ("f", "Filter by bucket (All/Problem/Interest/Wildcard/Saved)"),
-        ("p", "Toggle Profile & Privacy Audit view"),
+        ("p", "Toggle Profile, Release Radar & Privacy Audit"),
         ("[ / ]", "Step to older / newer digest date"),
-        ("?  or  Esc  or  q", "Close help / quit"),
+        ("?  or  Esc  or  q", "Close help / back / quit"),
     ]
     inner = box_w - 4
     box: list[str] = [
@@ -1209,6 +1392,8 @@ def render_frame(state: TUIState, width: int, height: int, *, now: float | None 
 
     if state.view_mode == "profile":
         body = _render_profile_body(state, width, body_h)
+    elif state.view_mode == "inspect":
+        body = _render_inspect_body(state, width, body_h)
     elif state.view_mode == "split":
         body = _render_split_body(state, width, body_h, ts)
     else:
@@ -1273,8 +1458,31 @@ def handle_key(
     now: float,
     opener=_open_url,
     copier=_copy_to_clipboard,
+    starrer=None,
+    inspector=None,
 ) -> bool:
     """Process one logical key event. Returns False to exit the TUI."""
+    if state.dismiss_prompt_repo:
+        target_repo = state.dismiss_prompt_repo
+        if key in ("esc", "q"):
+            state.dismiss_prompt_repo = None
+            state.set_toast("Dismiss cancelled", now, color=(148, 163, 184))
+            return True
+        if key in DISMISS_REASONS or key == "enter":
+            reason = DISMISS_REASONS.get(key, "")
+            lowered = target_repo.lower()
+            state.dismissed_repos.add(lowered)
+            state.undo_stack.append(lowered)
+            if store is not None:
+                store.dismiss(target_repo, reason=reason)
+            state.dismiss_prompt_repo = None
+            state.clamp_selection()
+            state.trigger_slide(1, now)
+            suffix = f" ({reason})" if reason else ""
+            state.set_toast(f"Dismissed {target_repo}{suffix} — press u to undo", now, color=(248, 113, 113))
+            return True
+        return True
+
     if state.show_help:
         if key in ("?", "esc", "q", "enter", " "):
             state.show_help = False
@@ -1284,6 +1492,10 @@ def handle_key(
     if key in ("q", "ctrl-c"):
         return False
     if key == "esc":
+        if state.view_mode == "inspect":
+            state.view_mode = state.prev_view_mode
+            state.card_scroll = 0
+            return True
         if state.view_mode != "carousel":
             state.view_mode = "carousel"
             state.card_scroll = 0
@@ -1320,13 +1532,13 @@ def handle_key(
 
     recs = state.visible_recs()
 
-    if key in ("right", "l", "tab", " ") and state.view_mode != "profile":
+    if key in ("right", "l", "tab", " ") and state.view_mode not in ("profile", "inspect"):
         if len(recs) > 1:
             state.selected_idx = (state.selected_idx + 1) % len(recs)
             state.trigger_slide(1, now)
         return True
 
-    if key in ("left", "h", "shift-tab") and state.view_mode != "profile":
+    if key in ("left", "h", "shift-tab") and state.view_mode not in ("profile", "inspect"):
         if len(recs) > 1:
             state.selected_idx = (state.selected_idx - 1) % len(recs)
             state.trigger_slide(-1, now)
@@ -1337,7 +1549,7 @@ def handle_key(
             state.selected_idx = (state.selected_idx + 1) % len(recs)
             state.trigger_slide(1, now)
         else:
-            state.card_scroll += 2
+            state.card_scroll += 3 if state.view_mode == "inspect" else 2
         return True
 
     if key in ("up", "k"):
@@ -1345,10 +1557,10 @@ def handle_key(
             state.selected_idx = (state.selected_idx - 1) % len(recs)
             state.trigger_slide(-1, now)
         else:
-            state.card_scroll = max(0, state.card_scroll - 2)
+            state.card_scroll = max(0, state.card_scroll - (3 if state.view_mode == "inspect" else 2))
         return True
 
-    if len(key) == 1 and "1" <= key <= "9" and state.view_mode != "profile":
+    if len(key) == 1 and "1" <= key <= "9" and state.view_mode not in ("profile", "inspect"):
         idx = int(key) - 1
         if 0 <= idx < len(recs) and idx != state.selected_idx:
             direction = 1 if idx > state.selected_idx else -1
@@ -1368,6 +1580,57 @@ def handle_key(
 
     full_name = str(rec.get("full_name") or "")
     url = str(rec.get("url") or f"https://github.com/{full_name}")
+
+    if key == "r":
+        if state.view_mode == "inspect":
+            state.view_mode = state.prev_view_mode
+            state.card_scroll = 0
+            return True
+        cache_key = full_name.lower()
+        if cache_key not in state.inspect_cache and inspector is not None:
+            try:
+                state.inspect_cache[cache_key] = inspector(full_name)
+            except Exception as exc:
+                state.set_toast(f"Inspect failed: {exc}", now, color=(248, 113, 113))
+                return True
+        state.prev_view_mode = state.view_mode if state.view_mode in ("carousel", "split") else "carousel"
+        state.view_mode = "inspect"
+        state.card_scroll = 0
+        return True
+
+    if key == "*":
+        if starrer is None:
+            state.set_toast("GitHub starring unavailable in offline mode", now, color=(250, 204, 21))
+            return True
+        ok, msg = starrer(full_name)
+        if ok:
+            state.starred_repos.add(full_name.lower())
+            if store is not None:
+                store.record_starred(full_name)
+            state.set_toast(f"★ {msg}", now, color=(251, 146, 60))
+        else:
+            state.set_toast(f"Star failed: {msg}", now, color=(248, 113, 113))
+        return True
+
+    if key == "e":
+        brief = build_eval_prompt(rec, state)
+        copied = copier(brief)
+        msg = (
+            f"Copied agent evaluation brief for {full_name} — paste into your coding agent"
+            if copied
+            else f"Clipboard unavailable — clone {url}"
+        )
+        state.set_toast(msg, now, color=(52, 211, 153), duration=3.0)
+        return True
+
+    if key == "n":
+        hn_url = str(rec.get("hn_url") or "")
+        if hn_url:
+            opener(hn_url)
+            state.set_toast(f"Opened HN discussion for {full_name}", now, color=(251, 146, 60))
+        else:
+            state.set_toast("No HN thread attached to this card", now, color=(148, 163, 184))
+        return True
 
     if key in ("enter", "o"):
         opened = opener(url)
@@ -1392,7 +1655,11 @@ def handle_key(
             state.set_toast(f"Already saved: {full_name}", now, color=(250, 204, 21))
         return True
 
-    if key in ("x", "d"):
+    if key == "d":
+        state.dismiss_prompt_repo = full_name
+        return True
+
+    if key == "x":
         lowered = full_name.lower()
         state.dismissed_repos.add(lowered)
         state.undo_stack.append(lowered)
@@ -1474,7 +1741,9 @@ def run_tui(
         return 1
 
     store = StateStore(config.state_dir)
+    gh_client = GitHubClient(config)
     saved = {str(r.get("full_name") or "").lower() for r in store.load_saved() if r.get("full_name")}
+    starred = store.load_starred()
     dismissed = store.load_dismissed()
 
     motion_env = (os.environ.get("HUBBAHUBBA_MOTION") or "").strip().lower()
@@ -1485,6 +1754,7 @@ def run_tui(
         digests=digests,
         digest_idx=start_idx,
         saved_repos=saved,
+        starred_repos=starred,
         dismissed_repos=dismissed,
         anim_enabled=anim_enabled,
         anim_start=now,
@@ -1529,7 +1799,14 @@ def run_tui(
 
             key = _read_key(fd, timeout=0.03 if in_transition else 0.08)
             if key is not None:
-                if not handle_key(key, state, store, now=time.monotonic()):
+                if not handle_key(
+                    key,
+                    state,
+                    store,
+                    now=time.monotonic(),
+                    starrer=gh_client.star_repository,
+                    inspector=gh_client.fetch_repo_details,
+                ):
                     break
                 resized[0] = True
     finally:

@@ -54,6 +54,20 @@ def _engine_overrides(args: argparse.Namespace) -> dict[str, object]:
     return overrides
 
 
+def _source_overrides(args: argparse.Namespace) -> dict[str, object]:
+    overrides: dict[str, object] = {}
+    git_dirs = getattr(args, "from_git", None)
+    if git_dirs:
+        overrides["git_roots"] = tuple(Path(d).expanduser() for d in git_dirs)
+    if getattr(args, "no_hn", False):
+        overrides["use_hn"] = False
+    if getattr(args, "no_exclude_starred", False):
+        overrides["exclude_starred"] = False
+    if getattr(args, "allow_slop", False):
+        overrides["filter_slop"] = False
+    return overrides
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     overrides: dict[str, object] = {
         "lookback_days": args.days,
@@ -61,6 +75,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "trending_since": args.since,
         "fetch_readmes": False if args.no_readme else None,
         **_engine_overrides(args),
+        **_source_overrides(args),
     }
     config = load_config(overrides=overrides)
     as_of = _parse_date(args.date)
@@ -116,7 +131,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_extract(args: argparse.Namespace) -> int:
-    config = load_config(overrides={"lookback_days": args.days, **_engine_overrides(args)})
+    config = load_config(
+        overrides={"lookback_days": args.days, **_engine_overrides(args), **_source_overrides(args)}
+    )
     bundle = stage_extract(config, as_of=_parse_date(args.date), save_artifact=args.out is None)
     if args.out:
         write_json_atomic(Path(args.out), bundle)
@@ -129,6 +146,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         overrides={
             "trending_since": args.since,
             "fetch_readmes": False if args.no_readme else None,
+            **_source_overrides(args),
         }
     )
     profile_path = Path(args.profile)
@@ -374,11 +392,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--top", type=int, help="Max repositories to recommend")
     p_run.add_argument("--since", choices=("daily", "weekly", "monthly"), help="GitHub Trending window")
     p_run.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    p_run.add_argument(
+        "--from-git",
+        action="append",
+        metavar="DIR",
+        help="Scan local git repositories under DIR (works standalone without autodream; repeatable)",
+    )
     _add_engine_args(p_run)
-    p_run.add_argument("--dry-run", action="store_true", help="Extract & sanitize queries only; no GitHub network calls")
+    p_run.add_argument("--dry-run", action="store_true", help="Extract & sanitize queries only; no network calls")
     p_run.add_argument("--print-queries", action="store_true", help="Print sanitized outbound queries to stderr")
     p_run.add_argument("--force", action="store_true", help="Rebuild even if today's digest exists")
     p_run.add_argument("--no-readme", action="store_true", help="Skip README excerpt fetches")
+    p_run.add_argument("--no-hn", action="store_true", help="Skip Show HN discovery")
+    p_run.add_argument("--no-exclude-starred", action="store_true", help="Do not auto-exclude repos you already starred on GitHub")
+    p_run.add_argument("--allow-slop", action="store_true", help="Keep curated awesome-lists and prompt-only repos")
     p_run.add_argument("--json", action="store_true", help="Print JSON output instead of formatted digest")
     p_run.add_argument("--plain", "--markdown", dest="plain", action="store_true", help="Emit plain Markdown without ANSI colors")
     p_run.add_argument("--color", action="store_true", help="Force rich ANSI terminal output even when piped")
@@ -388,17 +415,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.set_defaults(func=_cmd_run)
 
     p_ext = sub.add_parser("extract", help="Stage 1+2: extract profile & sanitized queries via configured agent")
-    p_ext.add_argument("--days", type=int, help="Trailing autodream days to analyze")
+    p_ext.add_argument("--days", type=int, help="Trailing days to analyze")
     p_ext.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    p_ext.add_argument(
+        "--from-git",
+        action="append",
+        metavar="DIR",
+        help="Scan local git repositories under DIR (repeatable)",
+    )
     _add_engine_args(p_ext)
     p_ext.add_argument("--out", help="Write profile JSON to path")
     p_ext.set_defaults(func=_cmd_extract)
 
-    p_fetch = sub.add_parser("fetch", help="Stage 3: fetch trending & rising GitHub candidates")
+    p_fetch = sub.add_parser("fetch", help="Stage 3: fetch trending & rising GitHub + Show HN candidates")
     p_fetch.add_argument("--profile", required=True, help="Path to profile JSON from extract")
     p_fetch.add_argument("--since", choices=("daily", "weekly", "monthly"), help="GitHub Trending window")
     p_fetch.add_argument("--date", help="Override run date (YYYY-MM-DD)")
     p_fetch.add_argument("--no-readme", action="store_true", help="Skip README excerpt fetches")
+    p_fetch.add_argument("--no-hn", action="store_true", help="Skip Show HN discovery")
+    p_fetch.add_argument("--no-exclude-starred", action="store_true", help="Do not exclude GitHub stars")
+    p_fetch.add_argument("--allow-slop", action="store_true", help="Keep awesome-lists / prompt-only repos")
     p_fetch.add_argument("--out", help="Write candidates JSON to path")
     p_fetch.set_defaults(func=_cmd_fetch)
 

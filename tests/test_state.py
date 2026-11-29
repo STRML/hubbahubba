@@ -35,8 +35,11 @@ class TestStateStore(unittest.TestCase):
             self.assertEqual(len(saved), 1)
             self.assertEqual(saved[0]["note"], "check prefix cache")
 
+            store.record_starred("OrgB/RepoTwo", as_of=date(2026, 11, 28))
+            self.assertIn("orgb/repotwo", store.load_starred())
+
             counts = store.counts()
-            self.assertEqual(counts, {"seen_unique": 2, "dismissed": 1, "saved": 1})
+            self.assertEqual(counts, {"seen_unique": 2, "dismissed": 1, "saved": 1, "starred": 1})
 
     def test_invalid_repo_format_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

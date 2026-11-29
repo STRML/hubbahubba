@@ -40,6 +40,9 @@ class CandidateRepo:
     forks: int = 0
     stars_period: int | None = None
     stars_period_label: str = ""
+    hn_points: int | None = None
+    hn_comments: int | None = None
+    hn_url: str = ""
     topics: list[str] = field(default_factory=list)
     created_at: str = ""
     pushed_at: str = ""
@@ -57,6 +60,9 @@ class CandidateRepo:
             "forks": self.forks,
             "stars_period": self.stars_period,
             "stars_period_label": self.stars_period_label,
+            "hn_points": self.hn_points,
+            "hn_comments": self.hn_comments,
+            "hn_url": self.hn_url,
             "topics": list(self.topics),
             "created_at": self.created_at,
             "pushed_at": self.pushed_at,
@@ -394,7 +400,7 @@ class GitHubClient:
             )
         return repos, None
 
-    def fetch_readme_excerpt(self, full_name: str, max_chars: int = 1200) -> str:
+    def fetch_readme_raw(self, full_name: str) -> str:
         if self._can_use_gh() and self._gh_bin:
             try:
                 proc = subprocess.run(
@@ -411,7 +417,7 @@ class GitHubClient:
                     check=False,
                 )
                 if proc.returncode == 0 and proc.stdout:
-                    return clean_readme_excerpt(proc.stdout, max_chars=max_chars)
+                    return proc.stdout
             except (OSError, subprocess.TimeoutExpired):
                 return ""
             return ""
@@ -424,9 +430,231 @@ class GitHubClient:
             headers=headers,
             timeout=12,
         )
+        return body if status == 200 else ""
+
+    def fetch_readme_excerpt(self, full_name: str, max_chars: int = 1200) -> str:
+        raw = self.fetch_readme_raw(full_name)
+        return clean_readme_excerpt(raw, max_chars=max_chars) if raw else ""
+
+    def _api_get_any(self, endpoint: str, params: dict[str, str] | None = None) -> tuple[object | None, str | None]:
+        params = params or {}
+        if self._can_use_gh() and self._gh_bin:
+            query_str = urllib.parse.urlencode(params)
+            full_endpoint = f"{endpoint}?{query_str}" if query_str else endpoint
+            try:
+                proc = subprocess.run(
+                    [self._gh_bin, "api", full_endpoint],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, f"gh api failed: {exc}"
+            if proc.returncode != 0:
+                err = (proc.stderr or "").strip().splitlines()
+                return None, f"gh api error: {err[0] if err else proc.returncode}"
+            try:
+                return json.loads(proc.stdout), None
+            except ValueError:
+                return None, "gh api returned invalid JSON"
+
+        query_str = urllib.parse.urlencode(params)
+        url = f"https://api.github.com/{endpoint.lstrip('/')}" + (f"?{query_str}" if query_str else "")
+        headers = {"Accept": "application/vnd.github+json"}
+        if self.config.github_token:
+            headers["Authorization"] = f"Bearer {self.config.github_token}"
+        status, body = _http_get(url, headers=headers, timeout=15)
+        if status == 403:
+            return None, "GitHub API rate limit reached (HTTP 403)"
         if status != 200 or not body:
-            return ""
-        return clean_readme_excerpt(body, max_chars=max_chars)
+            return None, f"GitHub API request failed (HTTP {status or 'network'})"
+        try:
+            return json.loads(body), None
+        except ValueError:
+            return None, "GitHub API returned invalid JSON"
+
+    def fetch_user_starred(self, *, max_pages: int = 3) -> set[str]:
+        """Return lowercase owner/repo set of the authenticated user's GitHub stars."""
+        if not self.is_authenticated:
+            return set()
+        starred: set[str] = set()
+        for page in range(1, max_pages + 1):
+            payload, err = self._api_get_any(
+                "user/starred", {"per_page": "100", "page": str(page)}
+            )
+            if err or not isinstance(payload, list) or not payload:
+                break
+            for item in payload:
+                if isinstance(item, dict):
+                    name = str(item.get("full_name") or "").strip().lower()
+                    if name:
+                        starred.add(name)
+            if len(payload) < 100:
+                break
+        return starred
+
+    def star_repository(self, full_name: str) -> tuple[bool, str]:
+        """Star a repository on GitHub via `gh api` or GITHUB_TOKEN."""
+        cleaned = full_name.strip()
+        if "/" not in cleaned:
+            return False, f"Invalid repo name: {full_name!r}"
+
+        if self._can_use_gh() and self._gh_bin:
+            try:
+                proc = subprocess.run(
+                    [self._gh_bin, "api", "-X", "PUT", f"user/starred/{cleaned}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, f"gh api failed: {exc}"
+            if proc.returncode == 0:
+                return True, f"Starred {cleaned} on GitHub"
+            err = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return False, err[0] if err else f"gh api exited {proc.returncode}"
+
+        if not self.config.github_token:
+            return False, "Sign in with `gh auth login` or set GITHUB_TOKEN to star repos"
+
+        req = urllib.request.Request(
+            f"https://api.github.com/user/starred/{cleaned}",
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.config.github_token}",
+                "Content-Length": "0",
+            },
+            method="PUT",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status in (200, 204):
+                    return True, f"Starred {cleaned} on GitHub"
+                return False, f"GitHub returned HTTP {resp.status}"
+        except urllib.error.HTTPError as exc:
+            return False, f"GitHub returned HTTP {exc.code}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return False, f"Network error: {exc}"
+
+    def fetch_recent_releases(self, full_name: str, *, since_iso: str) -> list[dict[str, str]]:
+        """Fetch non-draft GitHub releases published on or after since_iso."""
+        payload, err = self._api_get_any(f"repos/{full_name}/releases", {"per_page": "3"})
+        if err or not isinstance(payload, list):
+            return []
+        recent: list[dict[str, str]] = []
+        for item in payload:
+            if not isinstance(item, dict) or item.get("draft"):
+                continue
+            published = str(item.get("published_at") or item.get("created_at") or "")[:10]
+            if not published or published < since_iso:
+                continue
+            body_raw = str(item.get("body") or "")
+            summary = clean_readme_excerpt(body_raw, max_chars=240)
+            recent.append(
+                {
+                    "full_name": full_name,
+                    "tag": str(item.get("tag_name") or "").strip(),
+                    "name": str(item.get("name") or item.get("tag_name") or "").strip(),
+                    "published_at": published,
+                    "url": str(item.get("html_url") or f"https://github.com/{full_name}/releases"),
+                    "summary": summary,
+                }
+            )
+        return recent
+
+    def fetch_repo_details(self, full_name: str) -> dict[str, object]:
+        """Concurrently fetch live README, top-level tree, metadata, and latest release for TUI inspection."""
+        # Evaluate auth once before spawning threads.
+        _ = self.is_authenticated
+
+        def _meta():
+            data, _ = self._api_get_any(f"repos/{full_name}")
+            return data if isinstance(data, dict) else {}
+
+        def _tree():
+            data, _ = self._api_get_any(f"repos/{full_name}/contents")
+            if not isinstance(data, list):
+                return []
+            entries = []
+            for item in data:
+                if isinstance(item, dict) and item.get("name"):
+                    entries.append(
+                        {
+                            "name": str(item["name"]),
+                            "type": str(item.get("type") or "file"),
+                            "size": int(item.get("size") or 0),
+                        }
+                    )
+            entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, e["name"].lower()))
+            return entries[:24]
+
+        def _release():
+            data, _ = self._api_get_any(f"repos/{full_name}/releases/latest")
+            if not isinstance(data, dict) or not data.get("tag_name"):
+                return None
+            return {
+                "tag": str(data.get("tag_name") or ""),
+                "published_at": str(data.get("published_at") or "")[:10],
+                "name": str(data.get("name") or data.get("tag_name") or ""),
+            }
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_meta = pool.submit(_meta)
+            f_tree = pool.submit(_tree)
+            f_rel = pool.submit(_release)
+            f_readme = pool.submit(self.fetch_readme_raw, full_name)
+            meta = f_meta.result()
+            tree = f_tree.result()
+            release = f_rel.result()
+            readme = f_readme.result()
+
+        license_obj = meta.get("license")
+        license_name = ""
+        if isinstance(license_obj, dict):
+            license_name = str(license_obj.get("spdx_id") or license_obj.get("name") or "")
+
+        return {
+            "full_name": full_name,
+            "description": str(meta.get("description") or "").strip(),
+            "language": str(meta.get("language") or "").strip(),
+            "stars": int(meta.get("stargazers_count") or 0),
+            "forks": int(meta.get("forks_count") or 0),
+            "open_issues": int(meta.get("open_issues_count") or 0),
+            "license_name": license_name,
+            "default_branch": str(meta.get("default_branch") or "main"),
+            "pushed_at": str(meta.get("pushed_at") or "")[:10],
+            "created_at": str(meta.get("created_at") or "")[:10],
+            "latest_release": release,
+            "tree": tree,
+            "readme": readme,
+        }
+
+
+SLOP_NAME_RE = re.compile(
+    r"(?:^|/)(?:awesome[-_]|.*[-_]cheatsheet$|.*[-_]interview[-_]|.*[-_]roadmap$|.*[-_]prompts?$)",
+    re.IGNORECASE,
+)
+SLOP_DESC_RE = re.compile(
+    r"\b(?:curated list of|awesome list|collection of prompts|interview questions|cheat ?sheet|study guide)\b",
+    re.IGNORECASE,
+)
+
+
+def is_slop_candidate(repo: CandidateRepo) -> bool:
+    """Detect low-signal curated lists / prompt dumps without real code."""
+    lang = (repo.language or "").strip().lower()
+    no_code_lang = lang in ("", "markdown", "mdx", "text", "tex")
+    if SLOP_NAME_RE.search(repo.full_name) and no_code_lang:
+        return True
+    if SLOP_DESC_RE.search(repo.description or "") and no_code_lang:
+        return True
+    topics_lower = {t.lower() for t in repo.topics}
+    if ("awesome" in topics_lower or "awesome-list" in topics_lower) and no_code_lang:
+        return True
+    return False
 
 
 def _merge_candidate(existing: CandidateRepo, incoming: CandidateRepo) -> None:
@@ -443,6 +671,13 @@ def _merge_candidate(existing: CandidateRepo, incoming: CandidateRepo) -> None:
     ):
         existing.stars_period = incoming.stars_period
         existing.stars_period_label = incoming.stars_period_label
+    if incoming.hn_points is not None and (
+        existing.hn_points is None or incoming.hn_points > existing.hn_points
+    ):
+        existing.hn_points = incoming.hn_points
+        existing.hn_comments = incoming.hn_comments
+        if incoming.hn_url:
+            existing.hn_url = incoming.hn_url
     if not existing.created_at and incoming.created_at:
         existing.created_at = incoming.created_at
     if not existing.pushed_at and incoming.pushed_at:
@@ -461,8 +696,12 @@ def _pre_rank_score(repo: CandidateRepo) -> float:
     score = 0.0
     search_hits = sum(1 for src in repo.sources if src.startswith("github_search:"))
     trending_hits = sum(1 for src in repo.sources if src.startswith("github_trending:"))
+    hn_hits = sum(1 for src in repo.sources if src.startswith("show_hn:"))
     score += search_hits * 4.0
     score += trending_hits * 2.5
+    score += hn_hits * 3.5
+    if repo.hn_points:
+        score += min(repo.hn_points / 80.0, 4.0)
     if repo.stars_period:
         score += min(repo.stars_period / 250.0, 4.0)
     if repo.stars > 0:
@@ -480,7 +719,9 @@ def fetch_candidates(
     as_of: date | None = None,
     seen_repos: set[str] | None = None,
     dismissed_repos: set[str] | None = None,
+    starred_repos: set[str] | None = None,
     local_repo_names: set[str] | None = None,
+    extra_candidates: list[CandidateRepo] | None = None,
     client: GitHubClient | None = None,
 ) -> tuple[list[CandidateRepo], list[str]]:
     """Fetch, merge, filter, and optionally enrich trending/rising GitHub candidates."""
@@ -496,6 +737,9 @@ def fetch_candidates(
                 _merge_candidate(merged[key], repo)
             else:
                 merged[key] = repo
+
+    if extra_candidates:
+        absorb(extra_candidates)
 
     # Evaluate auth once on the main thread before fanning out worker threads.
     authed = gh.is_authenticated
@@ -552,6 +796,8 @@ def fetch_candidates(
         blocked_full.update(r.lower() for r in seen_repos)
     if dismissed_repos:
         blocked_full.update(r.lower() for r in dismissed_repos)
+    if starred_repos:
+        blocked_full.update(r.lower() for r in starred_repos)
     blocked_owners = {o.lower() for o in config.ignore_owners}
     local_names = {n.lower() for n in (local_repo_names or set())}
 
@@ -563,6 +809,8 @@ def fetch_candidates(
         if owner in blocked_owners:
             continue
         if name in local_names:
+            continue
+        if config.filter_slop and is_slop_candidate(repo):
             continue
         filtered.append(repo)
 

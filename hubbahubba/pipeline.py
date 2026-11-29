@@ -11,10 +11,12 @@ from typing import Callable, ContextManager
 from .autodream import Corpus, collect_corpus, render_corpus
 from .config import Config
 from .engine import resolve_engine, run_agent_json
+from .git_corpus import collect_git_corpus, merge_corpora
 from .github import CandidateRepo, GitHubClient, fetch_candidates
 from .prompts import build_extract_prompt, build_rank_prompt
 from .render import render_digest_markdown
 from .sanitize import SanitizedQuery, normalize_language, sanitize_queries
+from .sources import fetch_release_radar, fetch_show_hn
 from .state import StateStore, write_atomic, write_json_atomic
 
 
@@ -37,37 +39,63 @@ def _corpus_meta(corpus: Corpus) -> dict[str, object]:
     }
 
 
+def _has_corpus_signal(corpus: Corpus) -> bool:
+    return bool(
+        corpus.sessions_scanned > 0
+        or corpus.open_work_threads
+        or corpus.open_idea_threads
+        or corpus.dream_highlights
+    )
+
+
 def stage_extract(
     config: Config,
     *,
     as_of: date | None = None,
     save_artifact: bool = True,
 ) -> dict[str, object]:
-    """Stages 1 & 2: collect autodream corpus -> agent extract -> sanitize outbound queries."""
+    """Stages 1 & 2: collect autodream and/or local git corpus -> agent extract -> sanitize."""
     today = as_of or date.today()
     run_date = today.isoformat()
     spec = resolve_engine(config, stage_model=config.extract_model)
 
-    corpus = collect_corpus(
+    autodream_corpus = collect_corpus(
         config.autodream_dir,
         config.dreams_dir,
         lookback_days=config.lookback_days,
         as_of=today,
     )
-    if (
-        corpus.sessions_scanned == 0
-        and not corpus.open_work_threads
-        and not corpus.open_idea_threads
-        and not corpus.dream_highlights
-    ):
+    sources_used: list[str] = []
+    corpus: Corpus | None = None
+
+    if _has_corpus_signal(autodream_corpus):
+        corpus = autodream_corpus
+        sources_used.append("autodream")
+
+    if config.git_roots:
+        git_corpus = collect_git_corpus(
+            config.git_roots,
+            lookback_days=config.lookback_days,
+            as_of=today,
+        )
+        if _has_corpus_signal(git_corpus):
+            corpus = merge_corpora(corpus, git_corpus) if corpus is not None else git_corpus
+            sources_used.append("git")
+
+    if corpus is None:
+        hint = (
+            f"under {config.autodream_dir} or {config.dreams_dir}"
+            + (f" or --from-git ({', '.join(str(p) for p in config.git_roots)})" if config.git_roots else " (tip: pass --from-git ~/git to run standalone without autodream)")
+        )
         raise PipelineError(
-            f"No autodream data found between {corpus.start_date} and {corpus.end_date} "
-            f"under {config.autodream_dir} or {config.dreams_dir}."
+            f"No activity data found between {autodream_corpus.start_date} and "
+            f"{autodream_corpus.end_date} {hint}."
         )
 
+    taste = StateStore(config.state_dir).taste_summary()
     corpus_text = render_corpus(corpus, max_bytes=config.max_corpus_bytes)
     extract_prompt = build_extract_prompt(
-        corpus_text, max_queries=config.max_search_queries
+        corpus_text, max_queries=config.max_search_queries, taste=taste
     )
     profile = run_agent_json(
         extract_prompt,
@@ -104,6 +132,7 @@ def stage_extract(
     bundle: dict[str, object] = {
         "date": run_date,
         "engine": spec.label,
+        "sources": sources_used,
         "corpus": _corpus_meta(corpus),
         "profile": profile,
         "sanitized_queries": [
@@ -125,8 +154,9 @@ def stage_fetch(
     as_of: date | None = None,
     save_artifact: bool = True,
     client: GitHubClient | None = None,
+    hn_fetcher: Callable[..., tuple[list[CandidateRepo], list[str]]] | None = None,
 ) -> dict[str, object]:
-    """Stage 3: fetch trending & rising GitHub candidates using sanitized queries only."""
+    """Stage 3: fetch GitHub Trending, GitHub Search, Show HN, and Release Radar."""
     today = as_of or date.today()
     run_date = str(profile_bundle.get("date") or today.isoformat())
 
@@ -154,22 +184,55 @@ def stage_fetch(
     store = StateStore(config.state_dir)
     seen = store.recently_seen(as_of=today, cooldown_days=config.cooldown_days)
     dismissed = store.load_dismissed()
+    starred = store.load_starred()
     local_repos = {
         str(name).lower()
         for name in (profile_bundle.get("local_repo_names") or [])
         if isinstance(name, str)
     }
 
-    candidates, warnings = fetch_candidates(
+    gh = client or GitHubClient(config)
+    warnings: list[str] = []
+
+    if config.exclude_starred:
+        try:
+            starred |= gh.fetch_user_starred()
+        except Exception:
+            pass
+
+    hn_candidates: list[CandidateRepo] = []
+    if config.use_hn:
+        # When an offline fake GitHub client is injected without an explicit hn_fetcher, skip live HN network calls.
+        run_hn = hn_fetcher if hn_fetcher is not None else (fetch_show_hn if client is None else None)
+        if run_hn is not None:
+            hn_repos, hn_warns = run_hn(queries, as_of=today, days=config.lookback_days)
+            hn_candidates.extend(hn_repos)
+            warnings.extend(hn_warns)
+
+    candidates, gh_warnings = fetch_candidates(
         queries,
         languages,
         config,
         as_of=today,
         seen_repos=seen,
         dismissed_repos=dismissed,
+        starred_repos=starred if config.exclude_starred else None,
         local_repo_names=local_repos,
-        client=client,
+        extra_candidates=hn_candidates,
+        client=gh,
     )
+    warnings.extend(gh_warnings)
+
+    saved_names = [
+        str(row.get("full_name") or "")
+        for row in store.load_saved()
+        if isinstance(row, dict) and row.get("full_name")
+    ]
+    watch_list = list(dict.fromkeys([*saved_names, *config.watch_repos]))
+    releases, rel_warns = fetch_release_radar(
+        watch_list, gh, as_of=today, days=config.lookback_days
+    )
+    warnings.extend(rel_warns)
 
     bundle: dict[str, object] = {
         "date": run_date,
@@ -179,6 +242,7 @@ def stage_fetch(
         ],
         "languages": languages,
         "warnings": warnings,
+        "releases": releases,
         "candidates": [repo.to_dict() for repo in candidates],
     }
     if save_artifact:
@@ -239,6 +303,9 @@ def _validate_recommendations(
                 "stars": cand.get("stars", 0),
                 "stars_period": cand.get("stars_period"),
                 "stars_period_label": cand.get("stars_period_label") or "",
+                "hn_points": cand.get("hn_points"),
+                "hn_comments": cand.get("hn_comments"),
+                "hn_url": cand.get("hn_url") or "",
                 "topics": cand.get("topics") or [],
                 "sources": cand.get("sources") or [],
                 "fit_score": fit_score,
@@ -286,7 +353,8 @@ def stage_rank(
     recommendations: list[dict[str, object]] = []
 
     if candidates:
-        rank_prompt = build_rank_prompt(profile, candidates, top_n=config.top_n)
+        taste = StateStore(config.state_dir).taste_summary()
+        rank_prompt = build_rank_prompt(profile, candidates, top_n=config.top_n, taste=taste)
         ranked = run_agent_json(
             rank_prompt,
             config,
@@ -308,11 +376,13 @@ def stage_rank(
     digest: dict[str, object] = {
         "date": run_date,
         "engine": spec.label,
+        "sources": profile_bundle.get("sources") or ["autodream"],
         "corpus": profile_bundle.get("corpus") or {},
         "profile": profile,
         "overview": overview,
         "candidates_evaluated": len(candidates),
         "recommendations": recommendations,
+        "releases": candidates_bundle.get("releases") or [],
         "queries_sent": candidates_bundle.get("queries_sent")
         or profile_bundle.get("sanitized_queries")
         or [],

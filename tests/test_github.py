@@ -14,6 +14,7 @@ from hubbahubba.github import (
     GitHubClient,
     clean_readme_excerpt,
     fetch_candidates,
+    is_slop_candidate,
     parse_trending_html,
 )
 from hubbahubba.sanitize import SanitizedQuery
@@ -172,6 +173,53 @@ class TestGitHub(unittest.TestCase):
         # All 3 trending targets (all + python + typescript) and both READMEs fetched
         self.assertEqual(len(fake.trending_calls), 3)
         self.assertEqual(set(fake.readme_calls), {"coolorg/mlx-prefix-router", "ui-labs/zoom-safe-dnd"})
+
+    def test_anti_slop_and_starred_exclusion_and_hn_merge(self) -> None:
+        slop = CandidateRepo(
+            full_name="lists/awesome-ai-prompts",
+            url="https://github.com/lists/awesome-ai-prompts",
+            description="Curated list of prompts for LLMs",
+            language="",
+            stars=9000,
+        )
+        real = CandidateRepo(
+            full_name="real/awesome-kv-engine",
+            url="https://github.com/real/awesome-kv-engine",
+            description="Fast KV engine in Rust",
+            language="Rust",
+            stars=400,
+        )
+        self.assertTrue(is_slop_candidate(slop))
+        self.assertFalse(is_slop_candidate(real))
+
+        cfg = load_config(env={"HOME": "/tmp"}, overrides={"fetch_readmes": False})
+        fake = FakeGitHubClient(cfg)
+        hn_hit = CandidateRepo(
+            full_name="coolorg/mlx-prefix-router",
+            url="https://github.com/coolorg/mlx-prefix-router",
+            description="Show HN: Prefix router",
+            hn_points=280,
+            hn_comments=74,
+            hn_url="https://news.ycombinator.com/item?id=99999",
+            sources=["show_hn:recent"],
+        )
+        repos, _ = fetch_candidates(
+            [SanitizedQuery(query="mlx kv cache", language="python")],
+            ["python"],
+            cfg,
+            as_of=date(2026, 11, 28),
+            starred_repos={"ui-labs/zoom-safe-dnd"},
+            local_repo_names={"mlx-serve"},
+            extra_candidates=[hn_hit, slop],
+            client=fake,
+        )
+        names = [r.full_name for r in repos]
+        self.assertIn("coolorg/mlx-prefix-router", names)
+        self.assertNotIn("ui-labs/zoom-safe-dnd", names)  # excluded as already starred
+        self.assertNotIn("lists/awesome-ai-prompts", names)  # filtered as slop
+        top = next(r for r in repos if r.full_name == "coolorg/mlx-prefix-router")
+        self.assertEqual(top.hn_points, 280)
+        self.assertEqual(top.hn_url, "https://news.ycombinator.com/item?id=99999")
 
 
 if __name__ == "__main__":

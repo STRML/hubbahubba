@@ -68,6 +68,19 @@ def _parse_csv(raw: str | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
+def _parse_paths(raw: str | None) -> tuple[Path, ...]:
+    if not raw:
+        return ()
+    # Support both colon-separated and comma-separated path lists.
+    sep = ":" if ":" in raw and "," not in raw else ","
+    paths: list[Path] = []
+    for item in raw.split(sep):
+        cleaned = item.strip()
+        if cleaned:
+            paths.append(Path(os.path.expandvars(os.path.expanduser(cleaned))))
+    return tuple(dict.fromkeys(paths))
+
+
 @dataclass(frozen=True)
 class Config:
     autodream_dir: Path
@@ -90,11 +103,17 @@ class Config:
     max_search_queries: int = 8
     max_candidates: int = 40
     fetch_readmes: bool = True
+    exclude_starred: bool = True
+    filter_slop: bool = True
+    use_hn: bool = True
+    git_roots: tuple[Path, ...] = field(default_factory=tuple)
+    watch_repos: tuple[str, ...] = field(default_factory=tuple)
     ignore_owners: tuple[str, ...] = field(default_factory=tuple)
     ignore_repos: tuple[str, ...] = field(default_factory=tuple)
     block_terms: tuple[str, ...] = field(default_factory=tuple)
     github_token: str | None = None
     open_cmd: str | None = None
+    eval_cmd: str | None = None
 
     @property
     def digests_dir(self) -> Path:
@@ -184,11 +203,17 @@ def load_config(
         max_search_queries=_parse_int(get("HUBBAHUBBA_MAX_QUERIES"), 8, minimum=1),
         max_candidates=_parse_int(get("HUBBAHUBBA_MAX_CANDIDATES"), 40, minimum=5),
         fetch_readmes=_parse_bool(get("HUBBAHUBBA_FETCH_READMES"), True),
+        exclude_starred=_parse_bool(get("HUBBAHUBBA_EXCLUDE_STARRED"), True),
+        filter_slop=_parse_bool(get("HUBBAHUBBA_FILTER_SLOP"), True),
+        use_hn=_parse_bool(get("HUBBAHUBBA_HN"), True),
+        git_roots=_parse_paths(get("HUBBAHUBBA_GIT_ROOTS")),
+        watch_repos=_parse_csv(get("HUBBAHUBBA_WATCH_REPOS")),
         ignore_owners=_parse_csv(get("HUBBAHUBBA_IGNORE_OWNERS")),
         ignore_repos=_parse_csv(get("HUBBAHUBBA_IGNORE_REPOS")),
         block_terms=_parse_csv(get("HUBBAHUBBA_BLOCK_TERMS")),
         github_token=github_token,
         open_cmd=get("HUBBAHUBBA_OPEN"),
+        eval_cmd=get("HUBBAHUBBA_EVAL_CMD"),
     )
 
     if overrides:

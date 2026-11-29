@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import tempfile
 import unittest
 
@@ -185,6 +186,85 @@ class TestTUI(unittest.TestCase):
             self.assertTrue(handle_key("p", state, store, now=12.0))
             self.assertEqual(state.view_mode, "profile")
             self.assertFalse(handle_key("q", state, store, now=13.0))
+
+    def test_star_inspector_eval_and_dismiss_reason_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state")
+            digest = json.loads(json.dumps(DIGEST_A))
+            digest["recommendations"][0]["hn_points"] = 240
+            digest["recommendations"][0]["hn_url"] = "https://news.ycombinator.com/item?id=12345"
+            digest["releases"] = [
+                {
+                    "full_name": "inference-lab/prefix-lru",
+                    "tag": "v0.4.0",
+                    "published_at": "2026-11-27",
+                    "url": "https://github.com/inference-lab/prefix-lru/releases/tag/v0.4.0",
+                    "summary": "Added warm-slot radix cache eviction.",
+                }
+            ]
+            state = TUIState(digests=[("2026-11-28", digest)])
+            copied: list[str] = []
+            opened: list[str] = []
+
+            # Star directly on GitHub (*)
+            self.assertTrue(
+                handle_key(
+                    "*",
+                    state,
+                    store,
+                    now=1.0,
+                    starrer=lambda repo: (True, f"Starred {repo} on GitHub"),
+                )
+            )
+            self.assertIn("inference-lab/prefix-lru", state.starred_repos)
+            self.assertIn("inference-lab/prefix-lru", store.load_starred())
+
+            # Live Repo Inspector (r)
+            fake_details = {
+                "full_name": "inference-lab/prefix-lru",
+                "language": "Python",
+                "stars": 1840,
+                "forks": 92,
+                "open_issues": 14,
+                "license_name": "MIT",
+                "pushed_at": "2026-11-28",
+                "latest_release": {"tag": "v0.4.0", "published_at": "2026-11-27"},
+                "tree": [{"name": "src", "type": "dir"}, {"name": "pyproject.toml", "type": "file"}],
+                "readme": "# Prefix LRU\n\nFast warm KV prefix cache for Apple Silicon.",
+            }
+            self.assertTrue(
+                handle_key("r", state, store, now=2.0, inspector=lambda _: fake_details)
+            )
+            self.assertEqual(state.view_mode, "inspect")
+            insp_frame = strip_ansi(render_frame(state, 110, 32, now=2.0))
+            self.assertIn("REPO INSPECTOR", insp_frame)
+            self.assertIn("TOP-LEVEL FILES", insp_frame)
+            self.assertIn("v0.4.0", insp_frame)
+            self.assertIn("Fast warm KV prefix cache", insp_frame)
+            # Close inspector
+            self.assertTrue(handle_key("r", state, store, now=3.0))
+            self.assertEqual(state.view_mode, "carousel")
+
+            # Agent eval prompt (e) & HN thread open (n)
+            self.assertTrue(handle_key("e", state, store, now=4.0, copier=lambda t: copied.append(t) or True))
+            self.assertIn("git clone --depth 1", copied[0])
+            self.assertIn("Prefix-cache hit rate drops after swaps", copied[0])
+            self.assertTrue(handle_key("n", state, store, now=5.0, opener=lambda u: opened.append(u) or True))
+            self.assertEqual(opened, ["https://news.ycombinator.com/item?id=12345"])
+
+            # Dismiss with structured reason (d -> 1)
+            self.assertTrue(handle_key("d", state, store, now=6.0))
+            self.assertEqual(state.dismiss_prompt_repo, "inference-lab/prefix-lru")
+            self.assertTrue(handle_key("1", state, store, now=7.0))
+            self.assertIsNone(state.dismiss_prompt_repo)
+            taste = store.taste_summary()
+            self.assertEqual(taste["disliked"][0]["reason"], "thin wrapper / hype")
+
+            # Release Radar appears in Profile view
+            state.view_mode = "profile"
+            prof_frame = strip_ansi(render_frame(state, 110, 36, now=8.0))
+            self.assertIn("RELEASE RADAR", prof_frame)
+            self.assertIn("v0.4.0", prof_frame)
 
 
 if __name__ == "__main__":

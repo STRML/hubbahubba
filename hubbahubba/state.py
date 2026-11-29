@@ -64,6 +64,7 @@ class StateStore:
         self.seen_path = state_dir / "seen.jsonl"
         self.dismissed_path = state_dir / "dismissed.jsonl"
         self.saved_path = state_dir / "saved.jsonl"
+        self.starred_path = state_dir / "starred.jsonl"
 
     def recently_seen(self, *, as_of: date, cooldown_days: int) -> set[str]:
         if cooldown_days <= 0:
@@ -153,6 +154,46 @@ class StateStore:
         )
         _write_jsonl_atomic(self.saved_path, rows)
 
+    def load_starred(self) -> set[str]:
+        result: set[str] = set()
+        for row in _read_jsonl(self.starred_path):
+            repo = str(row.get("full_name") or "").strip().lower()
+            if repo:
+                result.add(repo)
+        return result
+
+    def record_starred(self, full_name: str, *, as_of: date | None = None) -> None:
+        cleaned = full_name.strip()
+        if "/" not in cleaned:
+            raise ValueError(f"Expected 'owner/repo', got {full_name!r}")
+        rows = _read_jsonl(self.starred_path)
+        key = cleaned.lower()
+        rows = [r for r in rows if str(r.get("full_name") or "").strip().lower() != key]
+        rows.append({"full_name": cleaned, "date": (as_of or date.today()).isoformat()})
+        _write_jsonl_atomic(self.starred_path, rows)
+
+    def taste_summary(self, *, max_saved: int = 15, max_dismissed: int = 20) -> dict[str, list[dict[str, str]]]:
+        """Compact feedback history passed into extract & rank prompts."""
+        saved_rows = _read_jsonl(self.saved_path)[-max_saved:]
+        dismissed_rows = _read_jsonl(self.dismissed_path)[-max_dismissed:]
+        liked = [
+            {
+                "full_name": str(r.get("full_name") or ""),
+                "note": str(r.get("note") or ""),
+            }
+            for r in saved_rows
+            if r.get("full_name")
+        ]
+        disliked = [
+            {
+                "full_name": str(r.get("full_name") or ""),
+                "reason": str(r.get("reason") or ""),
+            }
+            for r in dismissed_rows
+            if r.get("full_name")
+        ]
+        return {"liked": liked, "disliked": disliked}
+
     def counts(self) -> dict[str, int]:
         seen_repos = {
             str(r.get("full_name") or "").strip().lower()
@@ -163,4 +204,5 @@ class StateStore:
             "seen_unique": len(seen_repos),
             "dismissed": len(self.load_dismissed()),
             "saved": len(self.load_saved()),
+            "starred": len(self.load_starred()),
         }

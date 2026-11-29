@@ -1,19 +1,46 @@
-"""Prompts for the two agent stages (extract and rank)."""
+"""Prompts for the two agent stages (extract and rank), with taste memory."""
 
 from __future__ import annotations
 
 import json
 
 
-def build_extract_prompt(corpus_text: str, max_queries: int = 8) -> str:
+def _format_taste_block(taste: dict[str, list[dict[str, str]]] | None) -> str:
+    if not taste:
+        return ""
+    liked = taste.get("liked") or []
+    disliked = taste.get("disliked") or []
+    if not liked and not disliked:
+        return ""
+    lines = ["\n--- USER TASTE FEEDBACK (from prior runs) ---"]
+    if liked:
+        lines.append("Previously saved / liked repos:")
+        for item in liked:
+            note = f" — {item['note']}" if item.get("note") else ""
+            lines.append(f"- {item['full_name']}{note}")
+    if disliked:
+        lines.append("Previously dismissed repos (avoid similar low-signal patterns):")
+        for item in disliked:
+            reason = f" — reason: {item['reason']}" if item.get("reason") else ""
+            lines.append(f"- {item['full_name']}{reason}")
+    return "\n".join(lines) + "\n"
+
+
+def build_extract_prompt(
+    corpus_text: str,
+    max_queries: int = 8,
+    *,
+    taste: dict[str, list[dict[str, str]]] | None = None,
+) -> str:
+    taste_block = _format_taste_block(taste)
     return f"""You are a technical analyst summarizing a developer's recent coding activity.
-Analyze the nightly autodream activity corpus below and identify:
+Analyze the activity corpus below and identify:
 1. Their core technical interests (what they are actively building, exploring, or deferring as ideas).
-2. Their concrete, recurring technical problems, blockers, and friction points (especially open/dropped threads and repeated findings).
+2. Their concrete, recurring technical problems, blockers, and friction points (especially open/dropped threads, WIP branches, and repeated findings).
 3. Up to {max_queries} DE-IDENTIFIED, generic GitHub search queries that could surface trending open-source repositories capable of helping with those problems or interests.
 
 CRITICAL PRIVACY RULES FOR `search_queries` AND `languages`:
-- `search_queries` will be sent to the public GitHub Search API.
+- `search_queries` will be sent to the public GitHub Search API and Show HN search.
 - NEVER include private repository names, local folder names, usernames, company/client names, internal hostnames, file paths, secrets, or proprietary identifiers in `search_queries`.
 - Every query MUST be 2 to 5 generic technical keywords (e.g. "mlx kv cache inference", "react grid virtualization", "cli agent sandbox macos", "sqlite jsonl log viewer").
 - Prefer specific technical problem keywords over broad buzzwords like "ai" or "devtools".
@@ -53,8 +80,8 @@ Limits:
 - 3 to 7 problems
 - Up to {max_queries} search_queries
 - Up to 5 languages
-
---- AUTODREAM CORPUS ---
+{taste_block}
+--- ACTIVITY CORPUS ---
 {corpus_text}
 """
 
@@ -63,6 +90,8 @@ def build_rank_prompt(
     profile: dict[str, object],
     candidates: list[dict[str, object]],
     top_n: int = 8,
+    *,
+    taste: dict[str, list[dict[str, str]]] | None = None,
 ) -> str:
     compact_candidates = []
     for item in candidates:
@@ -73,6 +102,8 @@ def build_rank_prompt(
                 "language": item.get("language") or "",
                 "stars": item.get("stars", 0),
                 "stars_period": item.get("stars_period"),
+                "hn_points": item.get("hn_points"),
+                "hn_comments": item.get("hn_comments"),
                 "topics": item.get("topics") or [],
                 "created_at": item.get("created_at") or "",
                 "pushed_at": item.get("pushed_at") or "",
@@ -83,14 +114,16 @@ def build_rank_prompt(
 
     profile_json = json.dumps(profile, indent=2, ensure_ascii=False)
     candidates_json = json.dumps(compact_candidates, indent=2, ensure_ascii=False)
+    taste_block = _format_taste_block(taste)
 
     return f"""You are a technical curator matching trending open-source repositories to a developer's real work.
-Given the extracted interests & problems and a list of trending/rising public GitHub repositories, select the up to {top_n} repositories that would genuinely help this developer the most.
+Given the extracted interests & problems and a list of trending/rising public GitHub repositories (from GitHub Trending, GitHub Search, and Show HN), select the up to {top_n} repositories that would genuinely help this developer the most.
 
 SELECTION RULES:
 - You MUST ONLY pick `full_name` values that appear verbatim in the CANDIDATES list below. Never invent or modify a repository name.
 - Prioritize repositories that directly solve or shed light on one of the concrete `problems` (`bucket: "problem_solver"`), followed by strong `interests` matches (`bucket: "interest_match"`), and at most 1-2 genuinely clever trending discoveries (`bucket: "wildcard"`).
-- Reject generic tutorials, low-signal wrappers, unrelated hype repos, or baseline tools the developer clearly already uses.
+- Respect USER TASTE FEEDBACK if present: favor repos aligned with previously saved tools/notes and reject repos matching dismissed patterns or reasons.
+- Reject generic tutorials, awesome-lists, thin prompt wrappers, unrelated hype repos, or baseline tools the developer clearly already uses.
 - Be honest and specific in `why_it_helps`: name the exact problem or interest and explain concretely what the repo provides (using its description/README excerpt).
 - If fewer than {top_n} candidates are genuinely relevant, return fewer rather than padding with weak matches.
 
@@ -109,7 +142,7 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary) match
     }}
   ]
 }}
-
+{taste_block}
 --- USER PROFILE ---
 {profile_json}
 

@@ -10,21 +10,22 @@
 
 **Find the GitHub repos you wish you had found yesterday.**
 
-`hubbahubba` reads your nightly [autodream](https://github.com/STRML/autodream) logs, sees what you have been building and getting stuck on, and pulls trending GitHub repositories that directly match your work - inside an interactive terminal card browser.
+`hubbahubba` reads your nightly [autodream](https://github.com/STRML/autodream) logs - or works standalone against your local git repos with `--from-git` - sees what you have been building and getting stuck on, and pulls trending GitHub and Show HN repositories that directly match your work inside an interactive terminal card browser.
 
 ![hubbahubba browse interactive TUI animation: TrueColor gradient repo cards sliding smoothly, fit meter sweep, saving a repo, split list view, and profile drawer](docs/screenshots/tui.gif)
 
-*Slide through picks with `←`/`→`, press `Enter` to open in your browser, `s` to save, `x` to dismiss (`u` to undo), `v` for split list view, and `p` for your extracted profile.*
+*Slide through picks with `←`/`→`, press `Enter` to open, `r` for live README + file-tree inspection, `*` to star on GitHub, `e` to copy an agent evaluation brief, `s` to save, `x`/`d` to dismiss (`u` to undo), `v` for split list view, and `p` for your profile and Release Radar.*
 
 ## Why it beats scrolling GitHub Trending
 
 | | |
 |---|---|
-| Matched to your real bottlenecks | Instead of generic daily hype, every repo is picked against the bugs, dropped threads, and interests found in your last 14 days of coding sessions. |
-| No hallucinated links | Every recommendation comes from a live GitHub Trending or Search API hit with real star counts, weekly velocity, and README excerpts. Anything not fetched is dropped. |
-| Built-in privacy firewall | Outbound queries are scrubbed locally before touching GitHub - paths, emails, hostnames, tokens, `$USER`, local repo slugs, and your custom blocklist never leave the machine. |
-| Bring any model or local LLM | Works out of the box with `claude`, `omp`, `codex`, or any local command such as `ollama run qwen3`. |
-| Zero dependencies | Pure Python 3.10+ stdlib. Nothing to install into a virtualenv. |
+| Matched to your real bottlenecks | Picks repos against the bugs, dropped threads, WIP branches, and interests from your last 14 days of work - via `autodream` or standalone `--from-git ~/git`. |
+| Higher signal, less slop | Combines GitHub Trending, GitHub Search, and Show HN (with points and thread links), auto-excludes repos you already starred, filters out pure-Markdown awesome-lists, and drops any hallucinated name. |
+| Learns your taste | Saved repos, notes, and dismissal reasons feed directly into extraction and ranking so each run gets sharper. |
+| Actionable TUI | Inspect full READMEs and top-level file trees (`r`), star repos on GitHub (`*`), watch releases on saved repos, or copy a ready-made agent evaluation prompt (`e`) without leaving your terminal. |
+| Built-in privacy firewall | Outbound queries are scrubbed locally before touching GitHub or HN - paths, emails, hostnames, tokens, `$USER`, local repo slugs, and your custom blocklist never leave the machine. |
+| Bring any model or local LLM | Works out of the box with `claude`, `omp`, `codex`, or any local command such as `ollama run qwen3`. Zero third-party Python dependencies. |
 
 ## What your morning digest looks like
 
@@ -40,14 +41,15 @@ Run `hubbahubba run --dry-run` to preview your extracted profile, every sanitize
 
 ## Get started
 
-Requires Python 3.10+, nightly logs from [STRML/autodream](https://github.com/STRML/autodream), and any configured agent CLI (`claude`, `omp`, `codex`, or a local model command).
+Requires Python 3.10+, any configured agent CLI (`claude`, `omp`, `codex`, or a local model command), and either nightly logs from [STRML/autodream](https://github.com/STRML/autodream) or local git checkouts (`--from-git`).
 
 ```bash
 git clone https://github.com/STRML/hubbahubba ~/git/oss/hubbahubba
 cd ~/git/oss/hubbahubba
 ./install.sh --with-report-script    # symlinks ~/bin/hubbahubba, starter config, launchd job, autodream hook
-hubbahubba run --dry-run             # preview queries without hitting GitHub
+hubbahubba run --dry-run             # preview queries without hitting GitHub or HN
 hubbahubba run --tui                 # fetch, rank, and open the card browser
+hubbahubba run --from-git ~/git --tui  # standalone mode: scan local git repos without autodream
 ```
 
 Save repos you want to revisit or dismiss noise so future runs learn your taste:

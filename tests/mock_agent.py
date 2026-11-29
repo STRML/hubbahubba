@@ -58,7 +58,7 @@ def main(argv: list[str]) -> int:
 
     prompt_text = _read_prompt(argv)
 
-    if "--- AUTODREAM CORPUS ---" in prompt_text:
+    if "--- ACTIVITY CORPUS ---" in prompt_text or "--- AUTODREAM CORPUS ---" in prompt_text:
         payload = {
             "summary": "Building MLX local inference tooling and React layout libraries while automating agent workflows.",
             "languages": ["python", "typescript", "shell"],

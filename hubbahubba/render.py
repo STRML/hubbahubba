@@ -107,10 +107,15 @@ def render_digest_markdown(digest: dict[str, object]) -> str:
             meta_parts = [bucket, f"fit {fit}/10" if fit is not None else "", lang, stars_text]
             if period:
                 meta_parts.append(period)
+            hn_pts = rec.get("hn_points")
+            if isinstance(hn_pts, int) and hn_pts > 0:
+                meta_parts.append(f"{hn_pts} pts on HN")
             meta = " · ".join(part for part in meta_parts if part)
 
             lines.append(f"### {idx}. [{full_name}]({url})")
             lines.append(f"- **Meta**: {meta}")
+            if rec.get("hn_url"):
+                lines.append(f"- **HN thread**: {rec['hn_url']}")
             if matched:
                 lines.append(f"- **Matches**: {', '.join(f'`{m}`' for m in matched)}")
             if desc:
@@ -122,6 +127,21 @@ def render_digest_markdown(digest: dict[str, object]) -> str:
             if caveat:
                 lines.append(f"- **Caveat**: {caveat}")
             lines.append("")
+
+    releases = digest.get("releases") if isinstance(digest.get("releases"), list) else []
+    if releases:
+        lines.append("## Release Radar (Saved & Watched Repos)")
+        for rel in releases[:8]:
+            if not isinstance(rel, dict):
+                continue
+            rname = str(rel.get("full_name") or "")
+            tag = str(rel.get("tag") or "")
+            pub = str(rel.get("published_at") or "")
+            rurl = str(rel.get("url") or "")
+            rsum = str(rel.get("summary") or "").strip()
+            suffix = f" — {rsum}" if rsum else ""
+            lines.append(f"- **[{rname} {tag}]({rurl})** ({pub}){suffix}")
+        lines.append("")
 
     lines.append("## Outbound GitHub Queries (Privacy Audit)")
     if queries:

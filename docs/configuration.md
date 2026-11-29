@@ -44,6 +44,11 @@ Or pass `--with-report-script` when running `./install.sh` to wire it up automat
 | `HUBBAHUBBA_TOP` | `8` | Max repos per digest |
 | `HUBBAHUBBA_SINCE` | `weekly` | GitHub Trending window (`daily`, `weekly`, `monthly`) |
 | `HUBBAHUBBA_COOLDOWN_DAYS` | `30` | Days before a suggested repo can appear again |
+| `HUBBAHUBBA_HN` | `1` | Include Show HN GitHub launches (Algolia HN API) |
+| `HUBBAHUBBA_EXCLUDE_STARRED` | `1` | Auto-exclude repos you already starred on GitHub |
+| `HUBBAHUBBA_FILTER_SLOP` | `1` | Filter out pure-Markdown awesome-lists and prompt-only repos |
+| `HUBBAHUBBA_GIT_ROOTS` | unset | Colon- or comma-separated directories of local git repos (standalone or merged with autodream) |
+| `HUBBAHUBBA_WATCH_REPOS` | unset | Extra `owner/repo` entries checked by Release Radar (saved repos are always checked) |
 | `HUBBAHUBBA_IGNORE_OWNERS` | unset | Comma-separated GitHub owners to exclude |
 | `HUBBAHUBBA_IGNORE_REPOS` | unset | Comma-separated `owner/repo` entries to exclude |
 | `HUBBAHUBBA_BLOCK_TERMS` | unset | Comma-separated private terms always blocked from outbound queries |

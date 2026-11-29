@@ -35,11 +35,11 @@
 
 | Stage | Where it runs | What it touches |
 |---|---|---|
-| `collect` | Local Python | `findings/YYYY-MM-DD/*.json`, `rollup.tsv`, `session-cwds.tsv`, `threads.jsonl`, `dreams/*.md` |
-| `extract` | Configured agent (`claude`, `omp`, `codex`, or custom command) | Bounded corpus via stdin or `0600` `@file` (never in `argv`) |
+| `collect` | Local Python | `autodream` (`findings/`, `rollup.tsv`, `session-cwds.tsv`, `threads.jsonl`, `dreams/*.md`) and/or `--from-git` local git commits, WIP branches, and manifests |
+| `extract` | Configured agent (`claude`, `omp`, `codex`, or custom command) | Bounded corpus + taste memory (`saved`/`dismissed` reasons) via stdin or `0600` `@file` (never in `argv`) |
 | `sanitize` | Local Python | Drops paths, emails, URLs, `.ts.net`/`.local` hosts, IPs, tokens, qualifiers, `$USER`, compound local repo slugs, and `HUBBAHUBBA_BLOCK_TERMS` |
-| `fetch` | Public GitHub (`gh api` or HTTPS) | Sanitized keywords and language slugs only |
-| `rank` | Configured agent | Extracted profile + fetched candidate metadata and README excerpts |
+| `fetch` | Public GitHub + Show HN (`gh api` / HTTPS) | Sanitized keywords and language slugs only; auto-excludes your GitHub stars and Markdown-only awesome-lists; checks Release Radar on saved/watched repos |
+| `rank` | Configured agent | Extracted profile + taste memory + fetched candidate metadata, HN signals, and README excerpts |
 
 ## Privacy and safety
 
@@ -55,9 +55,12 @@ Run a digest or open the interactive browser:
 hubbahubba status                                        # check paths and config
 hubbahubba run --dry-run                                 # inspect profile and sanitized queries (no network)
 hubbahubba run --tui                                     # run, then open the animated card TUI
+hubbahubba run --from-git ~/git --tui                    # standalone mode without autodream
 hubbahubba browse                                        # browse digests in the TUI (alias: hubbahubba)
 hubbahubba show                                          # static rich output (--plain for raw Markdown)
 ```
+
+In the TUI: `←`/`→` slide cards, `Enter`/`o` open on GitHub, `n` open HN thread, `r` live README + file-tree inspector, `*` star on GitHub, `e` copy agent evaluation brief, `s` save, `x` instant dismiss, `d` dismiss with taste reason, `u` undo, `v` split list, `p` profile + Release Radar, `?` help.
 
 Override engine or model per run:
 
