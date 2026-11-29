@@ -14,7 +14,12 @@ from hubbahubba.git_corpus import collect_git_corpus, merge_corpora
 from hubbahubba.github import GitHubClient
 from hubbahubba.pipeline import stage_extract
 from hubbahubba.prompts import build_extract_prompt, build_rank_prompt
-from hubbahubba.sources import extract_github_repo_from_url, fetch_release_radar, parse_hn_hits
+from hubbahubba.sources import (
+    _pick_best_hn_thread,
+    extract_github_repo_from_url,
+    fetch_release_radar,
+    parse_hn_hits,
+)
 from hubbahubba.state import StateStore
 
 MOCK_AGENT = Path(__file__).resolve().parent / "mock_agent.py"
@@ -72,6 +77,16 @@ class TestSourcesAndStandaloneGit(unittest.TestCase):
         self.assertEqual(repos[0].hn_comments, 47)
         self.assertEqual(repos[0].hn_url, "https://news.ycombinator.com/item?id=42001")
         self.assertNotIn("Show HN:", repos[0].description)
+
+        best = _pick_best_hn_thread(
+            "coolorg/fast-cache",
+            [
+                {"objectID": "1", "url": "https://github.com/coolorg/fast-cache", "points": 45, "num_comments": 10},
+                {"objectID": "2", "url": "https://github.com/coolorg/fast-cache/tree/main", "points": 310, "num_comments": 88},
+                {"objectID": "3", "url": "https://github.com/other/repo", "points": 999, "num_comments": 200},
+            ],
+        )
+        self.assertEqual(best, (310, 88, "https://news.ycombinator.com/item?id=2"))
 
     def test_fetch_release_radar(self) -> None:
         cfg = load_config(env={"HOME": "/tmp"})

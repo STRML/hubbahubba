@@ -245,10 +245,19 @@ class TestTUI(unittest.TestCase):
             self.assertTrue(handle_key("r", state, store, now=3.0))
             self.assertEqual(state.view_mode, "carousel")
 
-            # Agent eval prompt (e) & HN thread open (n)
+            # Agent eval prompt (e) opens full eval brief on screen AND copies to clipboard
             self.assertTrue(handle_key("e", state, store, now=4.0, copier=lambda t: copied.append(t) or True))
+            self.assertEqual(state.view_mode, "eval")
             self.assertIn("git clone --depth 1", copied[0])
             self.assertIn("Prefix-cache hit rate drops after swaps", copied[0])
+            eval_frame = strip_ansi(render_frame(state, 110, 34, now=4.0))
+            self.assertIn("EVAL BRIEF", eval_frame)
+            self.assertIn("COPIED TO CLIPBOARD", eval_frame)
+            self.assertIn("git clone --depth 1", eval_frame)
+            self.assertIn("Prefix-cache hit rate drops after swaps", eval_frame)
+            # Pressing e again closes back to carousel
+            self.assertTrue(handle_key("e", state, store, now=4.5))
+            self.assertEqual(state.view_mode, "carousel")
             self.assertTrue(handle_key("n", state, store, now=5.0, opener=lambda u: opened.append(u) or True))
             self.assertEqual(opened, ["https://news.ycombinator.com/item?id=12345"])
 

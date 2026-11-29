@@ -268,7 +268,7 @@ class TUIState:
     digest_idx: int = 0
     selected_idx: int = 0
     filter_idx: int = 0
-    view_mode: str = "carousel"  # "carousel" | "split" | "profile" | "inspect"
+    view_mode: str = "carousel"  # "carousel" | "split" | "profile" | "inspect" | "eval"
     prev_view_mode: str = "carousel"
     show_help: bool = False
     saved_repos: set[str] = field(default_factory=set)
@@ -276,6 +276,8 @@ class TUIState:
     dismissed_repos: set[str] = field(default_factory=set)
     undo_stack: list[str] = field(default_factory=list)
     inspect_cache: dict[str, dict[str, object]] = field(default_factory=dict)
+    eval_prompt_text: str = ""
+    eval_copied: bool = False
     dismiss_prompt_repo: str | None = None
     toast_text: str = ""
     toast_color: RGB = (56, 189, 248)
@@ -1320,6 +1322,95 @@ def build_eval_prompt(rec: dict[str, object], state: TUIState) -> str:
     )
 
 
+def _render_eval_body(state: TUIState, width: int, height: int) -> list[str]:
+    """Display the full agent evaluation brief (also copied to clipboard)."""
+    rec = state.current_rec()
+    if rec is None:
+        return [" " * width] * height
+
+    full_name = str(rec.get("full_name") or "")
+    url = str(rec.get("url") or f"https://github.com/{full_name}")
+    brief = state.eval_prompt_text or build_eval_prompt(rec, state)
+
+    box_w = min(96, width - 4)
+    inner = max(36, box_w - 4)
+    left_pad = " " * max(0, (width - box_w) // 2)
+    grad_a: RGB = (16, 185, 129)
+    grad_b: RGB = (56, 189, 248)
+
+    status_pill = (
+        paint(" ✓ COPIED TO CLIPBOARD ", fg=(9, 13, 18), bg=(52, 211, 153), bold=True)
+        if state.eval_copied
+        else paint(" COPY FROM SCREEN ", fg=(9, 13, 18), bg=(250, 204, 21), bold=True)
+    )
+    title_left = (
+        paint("EVAL BRIEF  ", fg=(52, 211, 153), bold=True)
+        + osc8_link(paint(full_name, fg=(248, 250, 252), bold=True), url)
+    )
+    gap = inner - visible_len(title_left) - visible_len(status_pill)
+    head_row = f"{title_left}{' ' * gap}{status_pill}" if gap >= 2 else title_left
+
+    content: list[str] = []
+    for raw_line in brief.splitlines():
+        if not raw_line.strip():
+            content.append("")
+            continue
+        if raw_line.startswith("  git clone "):
+            cmd = raw_line.strip()
+            for wrapped in textwrap.wrap(cmd, width=max(20, inner - 4)):
+                content.append("  " + paint(f" {wrapped} ", fg=(103, 232, 249), bg=(23, 37, 54), bold=True))
+        elif raw_line.endswith(":") and not raw_line.startswith(" "):
+            content.append(paint(raw_line, fg=(56, 189, 248), bold=True))
+        elif raw_line.startswith("- "):
+            for i, wrapped in enumerate(textwrap.wrap(raw_line[2:], width=max(20, inner - 4))):
+                prefix = paint("  ▸ ", fg=(52, 211, 153), bold=True) if i == 0 else "    "
+                content.append(prefix + paint(wrapped, fg=(226, 232, 240)))
+        else:
+            for wrapped in textwrap.wrap(raw_line, width=inner):
+                content.append(highlight_inline_code(wrapped, base_fg=(226, 232, 240)))
+
+    card_max_h = max(14, height - 2)
+    natural_h = 5 + len(content) + 2
+    box_h = min(card_max_h, max(14, natural_h))
+    max_content = max(4, box_h - 6)
+    scroll = max(0, min(state.card_scroll, max(0, len(content) - max_content)))
+    visible_content = content[scroll : scroll + max_content]
+    while len(visible_content) < max_content:
+        visible_content.append("")
+
+    hint_left = paint("Paste into Claude Code, OMP, or Codex to vet this repo", fg=(148, 163, 184))
+    hint_right = paint("c copy again  ·  j/k scroll  ·  e/Esc back", fg=(100, 116, 139))
+    hgap = inner - visible_len(hint_left) - visible_len(hint_right)
+    footer_row = f"{hint_left}{' ' * hgap}{hint_right}" if hgap >= 2 else hint_right
+
+    box_lines = [
+        paint("╭", fg=grad_a)
+        + gradient_rule(box_w - 2, grad_a, grad_b, phase=state.shimmer_phase, ch="─", shimmer=state.anim_enabled)
+        + paint("╮", fg=grad_b),
+        f"{paint('│', fg=grad_a)} {pad_to(slice_ansi_line(head_row, 0, inner), inner)} {paint('│', fg=grad_b)}",
+        paint("├", fg=grad_a)
+        + gradient_rule(box_w - 2, (51, 65, 85), (71, 85, 105), ch="─", shimmer=False)
+        + paint("┤", fg=grad_b),
+    ]
+    for row in visible_content:
+        clipped = slice_ansi_line(row, 0, inner) if visible_len(row) > inner else pad_to(row, inner)
+        box_lines.append(f"{paint('│', fg=grad_a)} {clipped} {paint('│', fg=grad_b)}")
+    box_lines.append(f"{paint('│', fg=grad_a)} {pad_to(slice_ansi_line(footer_row, 0, inner), inner)} {paint('│', fg=grad_b)}")
+    box_lines.append(
+        paint("╰", fg=grad_a)
+        + gradient_rule(box_w - 2, grad_a, grad_b, phase=(state.shimmer_phase + 0.5) % 1.0, ch="─", shimmer=state.anim_enabled)
+        + paint("╯", fg=grad_b)
+    )
+
+    top_pad = max(0, (height - len(box_lines)) // 2)
+    rows = [" " * width] * top_pad
+    for ln in box_lines:
+        rows.append(pad_to(left_pad + ln, width))
+    while len(rows) < height:
+        rows.append(" " * width)
+    return rows[:height]
+
+
 def _overlay_help(rows: list[str], width: int, height: int) -> list[str]:
     box_w = min(68, width - 4)
     entries = [
@@ -1394,6 +1485,8 @@ def render_frame(state: TUIState, width: int, height: int, *, now: float | None 
         body = _render_profile_body(state, width, body_h)
     elif state.view_mode == "inspect":
         body = _render_inspect_body(state, width, body_h)
+    elif state.view_mode == "eval":
+        body = _render_eval_body(state, width, body_h)
     elif state.view_mode == "split":
         body = _render_split_body(state, width, body_h, ts)
     else:
@@ -1492,7 +1585,7 @@ def handle_key(
     if key in ("q", "ctrl-c"):
         return False
     if key == "esc":
-        if state.view_mode == "inspect":
+        if state.view_mode in ("inspect", "eval"):
             state.view_mode = state.prev_view_mode
             state.card_scroll = 0
             return True
@@ -1532,13 +1625,13 @@ def handle_key(
 
     recs = state.visible_recs()
 
-    if key in ("right", "l", "tab", " ") and state.view_mode not in ("profile", "inspect"):
+    if key in ("right", "l", "tab", " ") and state.view_mode not in ("profile", "inspect", "eval"):
         if len(recs) > 1:
             state.selected_idx = (state.selected_idx + 1) % len(recs)
             state.trigger_slide(1, now)
         return True
 
-    if key in ("left", "h", "shift-tab") and state.view_mode not in ("profile", "inspect"):
+    if key in ("left", "h", "shift-tab") and state.view_mode not in ("profile", "inspect", "eval"):
         if len(recs) > 1:
             state.selected_idx = (state.selected_idx - 1) % len(recs)
             state.trigger_slide(-1, now)
@@ -1549,7 +1642,7 @@ def handle_key(
             state.selected_idx = (state.selected_idx + 1) % len(recs)
             state.trigger_slide(1, now)
         else:
-            state.card_scroll += 3 if state.view_mode == "inspect" else 2
+            state.card_scroll += 3 if state.view_mode in ("inspect", "eval") else 2
         return True
 
     if key in ("up", "k"):
@@ -1557,10 +1650,10 @@ def handle_key(
             state.selected_idx = (state.selected_idx - 1) % len(recs)
             state.trigger_slide(-1, now)
         else:
-            state.card_scroll = max(0, state.card_scroll - (3 if state.view_mode == "inspect" else 2))
+            state.card_scroll = max(0, state.card_scroll - (3 if state.view_mode in ("inspect", "eval") else 2))
         return True
 
-    if len(key) == 1 and "1" <= key <= "9" and state.view_mode not in ("profile", "inspect"):
+    if len(key) == 1 and "1" <= key <= "9" and state.view_mode not in ("profile", "inspect", "eval"):
         idx = int(key) - 1
         if 0 <= idx < len(recs) and idx != state.selected_idx:
             direction = 1 if idx > state.selected_idx else -1
@@ -1613,14 +1706,23 @@ def handle_key(
         return True
 
     if key == "e":
+        if state.view_mode == "eval":
+            state.view_mode = state.prev_view_mode
+            state.card_scroll = 0
+            return True
         brief = build_eval_prompt(rec, state)
         copied = copier(brief)
+        state.eval_prompt_text = brief
+        state.eval_copied = copied
+        state.prev_view_mode = state.view_mode if state.view_mode in ("carousel", "split") else "carousel"
+        state.view_mode = "eval"
+        state.card_scroll = 0
         msg = (
-            f"Copied agent evaluation brief for {full_name} — paste into your coding agent"
+            f"Copied agent evaluation brief for {full_name}"
             if copied
-            else f"Clipboard unavailable — clone {url}"
+            else "Clipboard unavailable — copy evaluation brief from screen"
         )
-        state.set_toast(msg, now, color=(52, 211, 153), duration=3.0)
+        state.set_toast(msg, now, color=(52, 211, 153), duration=2.5)
         return True
 
     if key == "n":
@@ -1639,6 +1741,12 @@ def handle_key(
         return True
 
     if key == "c":
+        if state.view_mode == "eval" and state.eval_prompt_text:
+            copied = copier(state.eval_prompt_text)
+            state.eval_copied = copied
+            msg = "Copied evaluation brief to clipboard" if copied else "Clipboard unavailable"
+            state.set_toast(msg, now, color=(52, 211, 153))
+            return True
         copied = copier(url)
         msg = f"Copied {url}" if copied else f"Clipboard unavailable — {url}"
         state.set_toast(msg, now, color=(103, 232, 249))

@@ -16,7 +16,7 @@ from .github import CandidateRepo, GitHubClient, fetch_candidates
 from .prompts import build_extract_prompt, build_rank_prompt
 from .render import render_digest_markdown
 from .sanitize import SanitizedQuery, normalize_language, sanitize_queries
-from .sources import fetch_release_radar, fetch_show_hn
+from .sources import enrich_candidates_with_hn, fetch_release_radar, fetch_show_hn
 from .state import StateStore, write_atomic, write_json_atomic
 
 
@@ -222,6 +222,9 @@ def stage_fetch(
         client=gh,
     )
     warnings.extend(gh_warnings)
+
+    if config.use_hn and client is None:
+        enrich_candidates_with_hn(candidates)
 
     saved_names = [
         str(row.get("full_name") or "")
