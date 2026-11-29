@@ -35,7 +35,7 @@
 
 | Stage | Where it runs | What it touches |
 |---|---|---|
-| `collect` | Local Python | `autodream` (`findings/`, `rollup.tsv`, `session-cwds.tsv`, `threads.jsonl`, `dreams/*.md`) and/or `--from-git` local git commits, WIP branches, and manifests |
+| `collect` | Local Python | `autodream` (`findings/`, `rollup.tsv`, `session-cwds.tsv`, `threads.jsonl`, `dreams/*.md`), `--from-git` local git commits/branches/manifests, and/or `--from-sessions` recent user prompts from Claude Code, OMP, and Codex JSONL logs |
 | `extract` | Configured agent (`claude`, `omp`, `codex`, or custom command) | Bounded corpus + taste memory (`saved`/`dismissed` reasons) via stdin or `0600` `@file` (never in `argv`) |
 | `sanitize` | Local Python | Drops paths, emails, URLs, `.ts.net`/`.local` hosts, IPs, tokens, qualifiers, `$USER`, compound local repo slugs, and `HUBBAHUBBA_BLOCK_TERMS` |
 | `fetch` | Public GitHub + Show HN (`gh api` / HTTPS) | Sanitized keywords and language slugs only; auto-excludes your GitHub stars and Markdown-only awesome-lists; checks Release Radar on saved/watched repos |
@@ -55,12 +55,13 @@ Run a digest or open the interactive browser:
 hubbahubba status                                        # check paths and config
 hubbahubba run --dry-run                                 # inspect profile and sanitized queries (no network)
 hubbahubba run --tui                                     # run, then open the animated card TUI
-hubbahubba run --from-git ~/git --tui                    # standalone mode without autodream
+hubbahubba run --from-git ~/git --tui                    # standalone mode: local git repos without autodream
+hubbahubba run --from-sessions --tui                     # standalone mode: Claude/OMP/Codex session logs
 hubbahubba browse                                        # browse digests in the TUI (alias: hubbahubba)
 hubbahubba show                                          # static rich output (--plain for raw Markdown)
 ```
 
-In the TUI: `←`/`→` slide cards, `Enter`/`o` open on GitHub, `n` open HN thread, `r` live README + file-tree inspector, `*` star on GitHub, `e` copy agent evaluation brief, `s` save, `x` instant dismiss, `d` dismiss with taste reason, `u` undo, `v` split list, `p` profile + Release Radar, `?` help.
+In the TUI: `←`/`→` slide cards, `Enter`/`o` open on GitHub, `n` open HN thread, `r` live README + file-tree inspector (non-blocking), `*` star on GitHub (non-blocking), `e` show and copy agent evaluation brief, `s` save, `x` instant dismiss, `d` dismiss with taste reason, `u` undo, `v` split list, `p` profile + full digest overview + Release Radar, `R` refresh digest in place, `?` help. Mouse clicks work on top-bar tabs, filter pill, card pills, split/roster rows, stale banner, and modal buttons.
 
 Override engine or model per run:
 

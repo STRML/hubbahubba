@@ -17,6 +17,7 @@ from .github import CandidateRepo, GitHubClient, fetch_candidates
 from .prompts import build_extract_prompt, build_rank_prompt
 from .render import render_digest_markdown
 from .sanitize import SanitizedQuery, normalize_language, sanitize_queries
+from .session_corpus import collect_session_corpus, default_session_roots
 from .sources import enrich_candidates_with_hn, fetch_release_radar, fetch_show_hn
 from .state import StateStore, write_atomic, write_json_atomic
 
@@ -109,10 +110,21 @@ def stage_extract(
             corpus = merge_corpora(corpus, git_corpus) if corpus is not None else git_corpus
             sources_used.append("git")
 
+    if config.from_sessions or config.session_roots:
+        s_roots = config.session_roots or default_session_roots()
+        session_corpus = collect_session_corpus(
+            s_roots,
+            lookback_days=config.lookback_days,
+            as_of=today,
+        )
+        if _has_corpus_signal(session_corpus):
+            corpus = merge_corpora(corpus, session_corpus) if corpus is not None else session_corpus
+            sources_used.append("sessions")
+
     if corpus is None:
         hint = (
             f"under {config.autodream_dir} or {config.dreams_dir}"
-            + (f" or --from-git ({', '.join(str(p) for p in config.git_roots)})" if config.git_roots else " (tip: pass --from-git ~/git to run standalone without autodream)")
+            + (f" or --from-git ({', '.join(str(p) for p in config.git_roots)})" if config.git_roots else " (tip: pass --from-git ~/git or --from-sessions to run standalone without autodream)")
         )
         raise PipelineError(
             f"No activity data found between {autodream_corpus.start_date} and "

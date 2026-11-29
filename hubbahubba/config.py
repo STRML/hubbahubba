@@ -108,6 +108,8 @@ class Config:
     filter_slop: bool = True
     use_hn: bool = True
     git_roots: tuple[Path, ...] = field(default_factory=tuple)
+    from_sessions: bool = False
+    session_roots: tuple[Path, ...] = field(default_factory=tuple)
     watch_repos: tuple[str, ...] = field(default_factory=tuple)
     ignore_owners: tuple[str, ...] = field(default_factory=tuple)
     ignore_repos: tuple[str, ...] = field(default_factory=tuple)
@@ -209,6 +211,8 @@ def load_config(
         filter_slop=_parse_bool(get("HUBBAHUBBA_FILTER_SLOP"), True),
         use_hn=_parse_bool(get("HUBBAHUBBA_HN"), True),
         git_roots=_parse_paths(get("HUBBAHUBBA_GIT_ROOTS")),
+        from_sessions=_parse_bool(get("HUBBAHUBBA_FROM_SESSIONS"), False),
+        session_roots=_parse_paths(get("HUBBAHUBBA_SESSION_ROOTS")),
         watch_repos=_parse_csv(get("HUBBAHUBBA_WATCH_REPOS")),
         ignore_owners=_parse_csv(get("HUBBAHUBBA_IGNORE_OWNERS")),
         ignore_repos=_parse_csv(get("HUBBAHUBBA_IGNORE_REPOS")),

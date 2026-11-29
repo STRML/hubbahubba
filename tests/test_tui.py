@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import tempfile
+import threading
+import time
 import unittest
 
 from hubbahubba.state import StateStore
@@ -318,6 +320,136 @@ class TestTUI(unittest.TestCase):
             empty_state = TUIState(digests=[], refresh_prompt=True)
             empty_frame = strip_ansi(render_frame(empty_state, 100, 30, now=1.0))
             self.assertIn("FIRST RUN", empty_frame)
+
+    def test_async_inspector_and_star_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state")
+            state = TUIState(digests=[("2026-11-28", DIGEST_A)])
+            inspect_gate = threading.Event()
+            star_gate = threading.Event()
+
+            def slow_inspector(_repo: str) -> dict[str, object]:
+                inspect_gate.wait(timeout=2.0)
+                return {
+                    "full_name": "inference-lab/prefix-lru",
+                    "language": "Python",
+                    "stars": 1840,
+                    "forks": 92,
+                    "open_issues": 14,
+                    "license_name": "MIT",
+                    "pushed_at": "2026-11-28",
+                    "latest_release": {"tag": "v0.4.0", "published_at": "2026-11-27"},
+                    "tree": [{"name": "src", "type": "dir"}],
+                    "readme": "# Prefix LRU\n\nAsync loaded README body.",
+                }
+
+            def slow_starrer(repo: str) -> tuple[bool, str]:
+                star_gate.wait(timeout=2.0)
+                return True, f"Starred {repo} on GitHub"
+
+            # Trigger async inspect: switches immediately to inspect view with spinner
+            self.assertTrue(
+                handle_key("r", state, store, now=1.0, inspector=slow_inspector, async_actions=True)
+            )
+            self.assertEqual(state.view_mode, "inspect")
+            self.assertIn("inference-lab/prefix-lru", state.inspect_loading)
+            loading_frame = strip_ansi(render_frame(state, 110, 32, now=1.2))
+            self.assertIn("REPO INSPECTOR", loading_frame)
+            self.assertIn("Fetching README, file tree & latest release from GitHub", loading_frame)
+
+            # Release background inspector thread and wait for completion
+            inspect_gate.set()
+            deadline = time.monotonic() + 2.0
+            while "inference-lab/prefix-lru" in state.inspect_loading and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertNotIn("inference-lab/prefix-lru", state.inspect_loading)
+            loaded_frame = strip_ansi(render_frame(state, 110, 32, now=1.5))
+            self.assertIn("Async loaded README body.", loaded_frame)
+            self.assertIn("v0.4.0", loaded_frame)
+
+            # Trigger async star: non-blocking toast, completes on background thread
+            self.assertTrue(handle_key("r", state, store, now=2.0))
+            self.assertTrue(
+                handle_key("*", state, store, now=2.1, starrer=slow_starrer, async_actions=True)
+            )
+            self.assertIn("inference-lab/prefix-lru", state.star_loading)
+            self.assertIn("Starring", state.toast_text)
+            star_gate.set()
+            deadline = time.monotonic() + 2.0
+            while "inference-lab/prefix-lru" in state.star_loading and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertNotIn("inference-lab/prefix-lru", state.star_loading)
+            self.assertIn("inference-lab/prefix-lru", state.starred_repos)
+            self.assertIn("inference-lab/prefix-lru", store.load_starred())
+
+    def test_sgr_mouse_clicks_tabs_pills_split_roster_and_modal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state")
+            state = TUIState(digests=[("2026-11-28", DIGEST_A)])
+
+            def find_box(action: str) -> tuple[int, int]:
+                for row, x1, x2, act in state.hitboxes:
+                    if act == action:
+                        return (x1 + x2) // 2, row
+                raise AssertionError(f"Hitbox {action!r} not found in {state.hitboxes}")
+
+            # Carousel top bar hitboxes: tabs, filter pill, card pills
+            render_frame(state, 110, 32, now=1.0)
+            col, row = find_box("tab:split")
+            self.assertTrue(handle_key(f"click:{col}:{row}", state, store, now=1.1))
+            self.assertEqual(state.view_mode, "split")
+
+            # Split view registers list row hitboxes -> click second repo
+            render_frame(state, 110, 32, now=1.2)
+            col, row = find_box("jump:1")
+            # Use the split list row (row > 2) specifically
+            split_row = [hb for hb in state.hitboxes if hb[3] == "jump:1" and hb[0] > 2]
+            self.assertTrue(split_row)
+            s_row, sx1, sx2, _ = split_row[0]
+            self.assertTrue(handle_key(f"click:{(sx1 + sx2) // 2}:{s_row}", state, store, now=1.3))
+            self.assertEqual(state.selected_idx, 1)
+
+            # Click filter pill cycles active filter
+            col, row = find_box("f")
+            self.assertTrue(handle_key(f"click:{col}:{row}", state, store, now=1.4))
+            self.assertEqual(state.active_filter, "problem_solver")
+            # Cycle back to all via carousel view
+            state.filter_idx = 0
+            state.view_mode = "carousel"
+            state.selected_idx = 0
+
+            # Tall screen registers DECK OVERVIEW roster rows and DIGEST FOCUS banner
+            render_frame(state, 110, 52, now=2.0)
+            roster_hits = [hb for hb in state.hitboxes if hb[3] == "jump:1" and hb[0] > 5]
+            self.assertTrue(roster_hits)
+            r_row, rx1, rx2, _ = roster_hits[0]
+            self.assertTrue(handle_key(f"click:{(rx1 + rx2) // 2}:{r_row}", state, store, now=2.1))
+            self.assertEqual(state.selected_idx, 1)
+
+            # Clicking DIGEST FOCUS opens Profile view
+            focus_hits = [hb for hb in state.hitboxes if hb[3] == "tab:profile" and hb[0] > 2]
+            self.assertTrue(focus_hits)
+            f_row, fx1, fx2, _ = focus_hits[0]
+            self.assertTrue(handle_key(f"click:{(fx1 + fx2) // 2}:{f_row}", state, store, now=2.2))
+            self.assertEqual(state.view_mode, "profile")
+
+            # Modal buttons replace underlying hitboxes; clicking Browse cached dismisses modal
+            state.view_mode = "carousel"
+            state.stale_reason = "digest is 2 days old"
+            state.refresh_prompt = True
+            render_frame(state, 110, 32, now=3.0)
+            self.assertEqual([hb[3] for hb in state.hitboxes], ["enter", "esc"])
+            col, row = find_box("esc")
+            self.assertTrue(handle_key(f"click:{col}:{row}", state, store, now=3.1))
+            self.assertFalse(state.refresh_prompt)
+
+            # Error refresh modal exposes clickable Retry / Back buttons
+            state.refresh_job = RefreshJob(started_at=3.0, error="network error", done=True)
+            render_frame(state, 110, 32, now=3.5)
+            self.assertEqual([hb[3] for hb in state.hitboxes], ["R", "esc"])
+            col, row = find_box("esc")
+            self.assertTrue(handle_key(f"click:{col}:{row}", state, store, now=3.6))
+            self.assertIsNone(state.refresh_job)
 
 
 if __name__ == "__main__":

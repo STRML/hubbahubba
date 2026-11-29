@@ -334,6 +334,11 @@ class TUIState:
     dismissed_repos: set[str] = field(default_factory=set)
     undo_stack: list[str] = field(default_factory=list)
     inspect_cache: dict[str, dict[str, object]] = field(default_factory=dict)
+    inspect_loading: set[str] = field(default_factory=set)
+    inspect_errors: dict[str, str] = field(default_factory=dict)
+    star_loading: set[str] = field(default_factory=set)
+    hitboxes: list[tuple[int, int, int, str]] = field(default_factory=list)
+    _bg_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     eval_prompt_text: str = ""
     eval_copied: bool = False
     dismiss_prompt_repo: str | None = None
@@ -641,33 +646,46 @@ def _render_top_bar(state: TUIState, width: int) -> list[str]:
     else:
         date_nav = ""
 
-    # View tabs
+    # View tabs (with clickable hitboxes on row 1)
     tabs = [
         ("carousel", "Deck"),
         ("split", "Split"),
         ("inspect", "Inspect"),
         ("profile", "Profile"),
     ]
-    tab_pieces: list[str] = []
+    tab_pieces: list[tuple[str, str]] = []
     for key, label in tabs:
         if state.view_mode == key:
-            tab_pieces.append(paint(f" {label} ", fg=(9, 13, 18), bg=(226, 232, 240), bold=True))
+            styled = paint(f" {label} ", fg=(9, 13, 18), bg=(226, 232, 240), bold=True)
         else:
-            tab_pieces.append(paint(f" {label} ", fg=(148, 163, 184), bg=(15, 23, 42)))
+            styled = paint(f" {label} ", fg=(148, 163, 184), bg=(15, 23, 42))
+        tab_pieces.append((key, styled))
 
     left = f"{logo} {date_badge}{date_nav}"
-    right = " ".join(tab_pieces) + "  " + paint(engine, fg=(74, 222, 128), bold=True)
+    tabs_joined = " ".join(styled for _, styled in tab_pieces)
+    right = tabs_joined + "  " + paint(engine, fg=(74, 222, 128), bold=True)
     gap = width - visible_len(left) - visible_len(right)
-    row1 = f"{left}{' ' * max(2, gap)}{right}" if gap >= 2 else left
+    if gap >= 2:
+        row1 = f"{left}{' ' * gap}{right}"
+        tab_x = visible_len(left) + gap + 1  # 1-based terminal column
+        for key, styled in tab_pieces:
+            tw = visible_len(styled)
+            state.hitboxes.append((1, tab_x, tab_x + tw - 1, f"tab:{key}"))
+            tab_x += tw + 1
+    else:
+        row1 = left
 
-    # Filter + Deck indicator strip
+    # Filter + Deck indicator strip (row 2, clickable!)
     filter_pill = paint(
         f" Filter: {FILTER_LABELS[state.active_filter]} ({len(recs)}) ",
         fg=(226, 232, 240),
         bg=(30, 41, 59),
     )
+    fw = visible_len(filter_pill)
+    state.hitboxes.append((2, 1, fw, "f"))
 
     dots: list[str] = []
+    dot_x = fw + 4  # "   " separator + 1-based
     for idx, rec in enumerate(recs):
         bucket = str(rec.get("bucket") or "interest_match")
         theme = BUCKET_THEMES.get(bucket, BUCKET_THEMES["interest_match"])
@@ -675,9 +693,14 @@ def _render_top_bar(state: TUIState, width: int) -> list[str]:
         is_saved = str(rec.get("full_name") or "").lower() in state.saved_repos
         star = "★" if is_saved else ""
         if idx == state.selected_idx:
-            dots.append(paint(f" {idx + 1}{star} ", fg=(9, 13, 18), bg=accent, bold=True))
+            pill = paint(f" {idx + 1}{star} ", fg=(9, 13, 18), bg=accent, bold=True)
         else:
-            dots.append(paint(f" {idx + 1}{star} ", fg=accent, bg=(15, 23, 42)))
+            pill = paint(f" {idx + 1}{star} ", fg=accent, bg=(15, 23, 42))
+        pw = visible_len(pill)
+        if dot_x + pw - 1 <= width:
+            state.hitboxes.append((2, dot_x, dot_x + pw - 1, f"jump:{idx}"))
+        dot_x += pw + 1
+        dots.append(pill)
 
     deck_strip = " ".join(dots) if dots else paint("no cards match filter", fg=(100, 116, 139), italic=True)
     row2 = f"{filter_pill}   {deck_strip}"
@@ -690,8 +713,9 @@ def _render_top_bar(state: TUIState, width: int) -> list[str]:
         notice = (
             paint(" ⚠ ", fg=(9, 13, 18), bg=(250, 204, 21), bold=True)
             + paint(f" {state.stale_reason}  ", fg=(250, 204, 21))
-            + paint("press R to refresh", fg=(56, 189, 248), bold=True)
+            + paint("click or press R to refresh", fg=(56, 189, 248), bold=True)
         )
+        state.hitboxes.append((3, 1, min(width, visible_len(notice)), "R"))
         rows.append(pad_to(slice_ansi_line(notice, 0, width), width))
     rows.append(rule)
     return rows
@@ -817,7 +841,7 @@ def _render_deck_roster(
     visible = recs[start : start + max_items]
 
     head_left = paint("DECK OVERVIEW", fg=(148, 163, 184), bold=True)
-    head_right = paint("press 1-9 or ←/→ to jump", fg=(100, 116, 139))
+    head_right = paint("click, 1-9, or ←/→ to jump", fg=(100, 116, 139))
     head_gap = inner - visible_len(head_left) - visible_len(head_right)
     head_row = f"{head_left}{' ' * max(2, head_gap)}{head_right}" if head_gap >= 2 else head_left
 
@@ -962,7 +986,14 @@ def _render_signals_panel(
     return out
 
 
-def _render_carousel_body(state: TUIState, width: int, height: int, now: float) -> list[str]:
+def _render_carousel_body(
+    state: TUIState,
+    width: int,
+    height: int,
+    now: float,
+    *,
+    top_offset: int = 0,
+) -> list[str]:
     recs = state.visible_recs()
     if not recs:
         empty = [
@@ -1105,6 +1136,21 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
             + ([" " * width] * gap_bot)
             + signals_rows
         )
+        if top_offset > 0:
+            x1 = max(0, (width - card_w) // 2) + 1
+            x2 = x1 + card_w - 1
+            if focus_banner:
+                for off in range(len(focus_banner)):
+                    state.hitboxes.append((top_offset + top_pad + off + 1, x1, x2, "tab:profile"))
+            if roster_rows:
+                max_items = max(1, len(roster_rows) - 3)
+                r_start = 0
+                if len(recs) > max_items:
+                    r_start = max(0, min(state.selected_idx - max_items // 2, len(recs) - max_items))
+                roster_body_y = top_pad + len(focus_banner) + gap_top + len(card_rows) + gap_mid
+                for off in range(min(max_items, len(recs) - r_start)):
+                    row_1based = top_offset + roster_body_y + 2 + off + 1
+                    state.hitboxes.append((row_1based, x1, x2, f"jump:{r_start + off}"))
     else:
         top_pad = slack // 2
         rows = ([" " * width] * top_pad) + card_rows
@@ -1281,7 +1327,7 @@ def _render_profile_body(state: TUIState, width: int, height: int) -> list[str]:
     return visible[:height]
 
 
-def _render_inspect_body(state: TUIState, width: int, height: int) -> list[str]:
+def _render_inspect_body(state: TUIState, width: int, height: int, *, now: float = 0.0) -> list[str]:
     """Live Repo Inspector drawer showing file tree, release/health stats, and full README."""
     rec = state.current_rec()
     if rec is None:
@@ -1289,7 +1335,11 @@ def _render_inspect_body(state: TUIState, width: int, height: int) -> list[str]:
 
     full_name = str(rec.get("full_name") or "")
     url = str(rec.get("url") or f"https://github.com/{full_name}")
-    details = state.inspect_cache.get(full_name.lower()) or {}
+    cache_key = full_name.lower()
+    with state._bg_lock:
+        is_loading = cache_key in state.inspect_loading
+        load_error = state.inspect_errors.get(cache_key)
+        details = dict(state.inspect_cache.get(cache_key) or {})
 
     inner = min(96, width - 4)
     left_pad = " " * max(2, (width - inner) // 2)
@@ -1302,6 +1352,44 @@ def _render_inspect_body(state: TUIState, width: int, height: int) -> list[str]:
     gap = inner - visible_len(title) - visible_len(hint)
     lines.append(left_pad + (f"{title}{' ' * gap}{hint}" if gap >= 2 else title))
     lines.append(left_pad + gradient_rule(inner, (56, 189, 248), (129, 140, 248), ch="─", shimmer=False))
+
+    if is_loading:
+        spinner = SPINNER_FRAMES[int(now * 10) % len(SPINNER_FRAMES)]
+        wave = gradient_rule(
+            max(20, inner - 4),
+            (56, 189, 248),
+            (129, 140, 248),
+            phase=(now * 0.55) % 1.0,
+            ch="━",
+            shimmer=state.anim_enabled,
+        )
+        lines.extend(
+            [
+                "",
+                left_pad + paint(f"  {spinner} Fetching README, file tree & latest release from GitHub…", fg=(56, 189, 248), bold=True),
+                "",
+                left_pad + "  " + wave,
+                "",
+                left_pad + paint("  Press r or Esc anytime to return to the card deck.", fg=(100, 116, 139)),
+            ]
+        )
+        visible = [pad_to(slice_ansi_line(ln, 0, width), width) for ln in lines[:height]]
+        while len(visible) < height:
+            visible.append(" " * width)
+        return visible[:height]
+
+    if load_error and not details:
+        lines.extend(
+            [
+                "",
+                left_pad + paint(f"  ✗ Could not load repo details: {load_error}", fg=(248, 113, 113), bold=True),
+                left_pad + paint("  Press r to return, or o/Enter to open on GitHub.", fg=(148, 163, 184)),
+            ]
+        )
+        visible = [pad_to(slice_ansi_line(ln, 0, width), width) for ln in lines[:height]]
+        while len(visible) < height:
+            visible.append(" " * width)
+        return visible[:height]
 
     lang = str(details.get("language") or rec.get("language") or "—")
     stars = details.get("stars") or rec.get("stars") or 0
@@ -1590,6 +1678,17 @@ def _overlay_refresh_prompt(
         + gradient_rule(box_w - 2, grad_a, grad_b, phase=(state.shimmer_phase + 0.5) % 1.0, ch="─", shimmer=shimmer)
         + paint("╯", fg=grad_b)
     )
+    # Register clickable modal button hitboxes (replacing underlying hitboxes while modal is up)
+    state.hitboxes.clear()
+    start_y = max(1, (height - len(box)) // 2)
+    start_x = max(0, (width - box_w) // 2)
+    btn_row_1based = start_y + len(box) - 2  # row containing buttons (1-based)
+    p_start = start_x + 2 + len(btn_pad) + 1
+    p_end = p_start + visible_len(btn_primary) - 1
+    s_start = p_end + 5  # "    " gap
+    s_end = s_start + visible_len(btn_secondary) - 1
+    state.hitboxes.append((btn_row_1based, p_start, p_end, "enter"))
+    state.hitboxes.append((btn_row_1based, s_start, s_end, "esc" if has_digests else "q"))
     return _overlay_modal_box(rows, box, box_w, width, height)
 
 
@@ -1680,6 +1779,9 @@ def _overlay_refresh_progress(
         content.append("")
         content.append("  " + paint(truncate_plain(notes[-1], inner - 4), fg=(148, 163, 184), italic=True))
 
+    err_pad = ""
+    retry_btn = ""
+    back_btn = ""
     if error:
         content.append("")
         for ln in textwrap.wrap(error, width=max(24, inner - 4))[:3]:
@@ -1688,7 +1790,8 @@ def _overlay_refresh_progress(
         retry_btn = paint("  R  Retry  ", fg=(9, 13, 18), bg=(52, 211, 153), bold=True)
         back_btn = paint("  Esc  Back  ", fg=(226, 232, 240), bg=(30, 41, 59), bold=True)
         btns = f"{retry_btn}   {back_btn}"
-        content.append((" " * max(0, (inner - visible_len(btns)) // 2)) + btns)
+        err_pad = " " * max(0, (inner - visible_len(btns)) // 2)
+        content.append(err_pad + btns)
     else:
         content.append("")
         content.append(
@@ -1717,6 +1820,18 @@ def _overlay_refresh_progress(
         + gradient_rule(box_w - 2, grad_a, grad_b, phase=(state.shimmer_phase + 0.5) % 1.0, ch="─", shimmer=shimmer)
         + paint("╯", fg=grad_b)
     )
+    # Replace underlying hitboxes while progress modal is active; expose Retry/Back on error
+    state.hitboxes.clear()
+    if error:
+        start_y = max(1, (height - len(box)) // 2)
+        start_x = max(0, (width - box_w) // 2)
+        btn_row_1based = start_y + len(box) - 2
+        r_start = start_x + 2 + len(err_pad) + 1
+        r_end = r_start + visible_len(retry_btn) - 1
+        b_start = r_end + 4  # "   " gap
+        b_end = b_start + visible_len(back_btn) - 1
+        state.hitboxes.append((btn_row_1based, r_start, r_end, "R"))
+        state.hitboxes.append((btn_row_1based, b_start, b_end, "esc"))
     return _overlay_modal_box(rows, box, box_w, width, height)
 
 
@@ -1786,6 +1901,7 @@ def render_frame(state: TUIState, width: int, height: int, *, now: float | None 
     ts = time.monotonic() if now is None else now
     width = max(60, width)
     height = max(18, height)
+    state.hitboxes.clear()
 
     top = _render_top_bar(state, width)
     footer = _render_footer(state, width, ts)
@@ -1794,13 +1910,19 @@ def render_frame(state: TUIState, width: int, height: int, *, now: float | None 
     if state.view_mode == "profile":
         body = _render_profile_body(state, width, body_h)
     elif state.view_mode == "inspect":
-        body = _render_inspect_body(state, width, body_h)
+        body = _render_inspect_body(state, width, body_h, now=ts)
     elif state.view_mode == "eval":
         body = _render_eval_body(state, width, body_h)
     elif state.view_mode == "split":
         body = _render_split_body(state, width, body_h, ts)
+        # Register split-list row hitboxes (body starts at 1-based row len(top)+1; list items start at +2)
+        list_w = max(28, min(38, width // 3))
+        for idx in range(len(state.visible_recs())):
+            row_1based = len(top) + 3 + idx
+            if row_1based <= len(top) + body_h:
+                state.hitboxes.append((row_1based, 1, list_w, f"jump:{idx}"))
     else:
-        body = _render_carousel_body(state, width, body_h, ts)
+        body = _render_carousel_body(state, width, body_h, ts, top_offset=len(top))
 
     rows = top + body + footer
     if state.refresh_job is not None:
@@ -1857,6 +1979,22 @@ def _open_url(url: str) -> bool:
         return False
 
 
+def _resolve_click(key: str, state: TUIState) -> str | None:
+    if not key.startswith("click:"):
+        return None
+    parts = key.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        col, row = int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+    for h_row, x1, x2, action in state.hitboxes:
+        if row == h_row and x1 <= col <= x2:
+            return action
+    return None
+
+
 def handle_key(
     key: str,
     state: TUIState,
@@ -1868,8 +2006,19 @@ def handle_key(
     starrer=None,
     inspector=None,
     refresher=None,
+    async_actions: bool = False,
 ) -> bool:
-    """Process one logical key event. Returns False to exit the TUI."""
+    """Process one logical key or mouse click event. Returns False to exit the TUI."""
+    raw_click = key.startswith("click:")
+    if raw_click:
+        if state.show_help:
+            state.show_help = False
+            return True
+        mapped = _resolve_click(key, state)
+        if not mapped:
+            return True
+        key = mapped
+
     if state.refresh_job is not None:
         if key == "ctrl-c":
             return False
@@ -1928,6 +2077,45 @@ def handle_key(
         if key in ("?", "esc", "q", "enter", " "):
             state.show_help = False
             return True
+        return True
+
+    if key.startswith("tab:"):
+        target_tab = key.split(":", 1)[1]
+        if target_tab == "inspect":
+            if state.view_mode != "inspect":
+                return handle_key(
+                    "r",
+                    state,
+                    store,
+                    now=now,
+                    opener=opener,
+                    copier=copier,
+                    starrer=starrer,
+                    inspector=inspector,
+                    refresher=refresher,
+                    async_actions=async_actions,
+                )
+            return True
+        if target_tab in ("carousel", "split", "profile"):
+            state.view_mode = target_tab
+            state.card_scroll = 0
+            if target_tab in ("carousel", "split"):
+                state.trigger_slide(1, now)
+        return True
+
+    if key.startswith("jump:"):
+        try:
+            idx = int(key.split(":", 1)[1])
+        except ValueError:
+            return True
+        recs = state.visible_recs()
+        if 0 <= idx < len(recs):
+            if state.view_mode in ("profile", "inspect", "eval"):
+                state.view_mode = "carousel"
+            if idx != state.selected_idx:
+                direction = 1 if idx > state.selected_idx else -1
+                state.selected_idx = idx
+                state.trigger_slide(direction, now)
         return True
 
     if key == "R":
@@ -2035,24 +2223,81 @@ def handle_key(
             state.card_scroll = 0
             return True
         cache_key = full_name.lower()
-        if cache_key not in state.inspect_cache and inspector is not None:
-            try:
-                state.inspect_cache[cache_key] = inspector(full_name)
-            except Exception as exc:
-                state.set_toast(f"Inspect failed: {exc}", now, color=(248, 113, 113))
-                return True
         state.prev_view_mode = state.view_mode if state.view_mode in ("carousel", "split") else "carousel"
         state.view_mode = "inspect"
         state.card_scroll = 0
+        with state._bg_lock:
+            already_cached = cache_key in state.inspect_cache
+            already_loading = cache_key in state.inspect_loading
+        if not already_cached and not already_loading and inspector is not None:
+            if async_actions:
+                with state._bg_lock:
+                    state.inspect_loading.add(cache_key)
+                    state.inspect_errors.pop(cache_key, None)
+
+                def _fetch_inspect(repo_name: str = full_name, ckey: str = cache_key) -> None:
+                    try:
+                        data = inspector(repo_name)
+                        with state._bg_lock:
+                            state.inspect_cache[ckey] = data
+                    except Exception as exc:
+                        with state._bg_lock:
+                            state.inspect_errors[ckey] = str(exc)
+                    finally:
+                        with state._bg_lock:
+                            state.inspect_loading.discard(ckey)
+
+                threading.Thread(target=_fetch_inspect, daemon=True).start()
+            else:
+                try:
+                    data = inspector(full_name)
+                    with state._bg_lock:
+                        state.inspect_cache[cache_key] = data
+                except Exception as exc:
+                    state.view_mode = state.prev_view_mode
+                    state.set_toast(f"Inspect failed: {exc}", now, color=(248, 113, 113))
         return True
 
     if key == "*":
         if starrer is None:
             state.set_toast("GitHub starring unavailable in offline mode", now, color=(250, 204, 21))
             return True
+        cache_key = full_name.lower()
+        if async_actions:
+            with state._bg_lock:
+                if cache_key in state.star_loading:
+                    return True
+                state.star_loading.add(cache_key)
+            state.set_toast(f"Starring {full_name} on GitHub…", now, color=(56, 189, 248), duration=4.0)
+
+            def _do_star(repo_name: str = full_name, ckey: str = cache_key) -> None:
+                try:
+                    ok, msg = starrer(repo_name)
+                except Exception as exc:
+                    ok, msg = False, str(exc)
+                ts_done = time.monotonic()
+                with state._bg_lock:
+                    state.star_loading.discard(ckey)
+                    if ok:
+                        state.starred_repos.add(ckey)
+                if ok and store is not None:
+                    try:
+                        store.record_starred(repo_name)
+                    except Exception:
+                        pass
+                state.set_toast(
+                    f"★ {msg}" if ok else f"Star failed: {msg}",
+                    ts_done,
+                    color=(251, 146, 60) if ok else (248, 113, 113),
+                    duration=3.0,
+                )
+
+            threading.Thread(target=_do_star, daemon=True).start()
+            return True
+
         ok, msg = starrer(full_name)
         if ok:
-            state.starred_repos.add(full_name.lower())
+            state.starred_repos.add(cache_key)
             if store is not None:
                 store.record_starred(full_name)
             state.set_toast(f"★ {msg}", now, color=(251, 146, 60))
@@ -2172,11 +2417,18 @@ def _read_key(fd: int, timeout: float) -> str | None:
             return "down"
         if seq == b"Z":
             return "shift-tab"
-        # SGR mouse wheel: \x1b[<64;x;yM (up) / \x1b[<65;x;yM (down)
+        # SGR mouse wheel & left-click: \x1b[<button;x;yM
         if seq.startswith(b"<64;"):
             return "left"
         if seq.startswith(b"<65;"):
             return "right"
+        if seq.startswith(b"<0;") and seq.endswith(b"M"):
+            try:
+                coords = seq[3:-1].decode("ascii").split(";")
+                if len(coords) == 2 and coords[0].isdigit() and coords[1].isdigit():
+                    return f"click:{coords[0]}:{coords[1]}"
+            except Exception:
+                return None
         return None
     try:
         ch = data.decode("utf-8", errors="ignore")
@@ -2297,7 +2549,9 @@ def run_tui(
                     )
                     resized[0] = True
 
-            in_transition = state.anim_progress(now) < 1.0 or state.refresh_job is not None
+            with state._bg_lock:
+                bg_busy = bool(state.inspect_loading or state.star_loading)
+            in_transition = state.anim_progress(now) < 1.0 or state.refresh_job is not None or bg_busy
             fps_interval = (1.0 / 28.0) if in_transition else (0.08 if anim_enabled else 0.25)
 
             if resized[0] or (now - last_draw) >= fps_interval:
@@ -2323,6 +2577,7 @@ def run_tui(
                     starrer=gh_client.star_repository,
                     inspector=gh_client.fetch_repo_details,
                     refresher=lambda: _start_refresh_job(config),
+                    async_actions=True,
                 ):
                     break
                 resized[0] = True

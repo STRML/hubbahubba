@@ -51,6 +51,7 @@ BG_COLORS = {
 }
 
 MOCK_DIGEST = {
+    "schema_version": 2,
     "date": "2026-11-28",
     "engine": "claude (sonnet)",
     "corpus": {
@@ -105,6 +106,9 @@ MOCK_DIGEST = {
             "language": "Python",
             "stars": 1840,
             "stars_period_label": "492 stars this week",
+            "hn_points": 312,
+            "hn_comments": 84,
+            "hn_url": "https://news.ycombinator.com/item?id=48100001",
             "fit_score": 9,
             "bucket": "problem_solver",
             "matched_ids": ["prob-1", "int-1"],
@@ -147,6 +151,22 @@ MOCK_DIGEST = {
             "why_it_helps": "Flags overly permissive write rules and symlink escapes in agent sandbox profiles before runtime.",
             "how_to_try": "Run `seatbelt-lint --strict profile.sb` on your headless runner profile.",
             "caveat": "macOS Seatbelt syntax only (no bwrap support yet).",
+        },
+    ],
+    "releases": [
+        {
+            "full_name": "inference-lab/prefix-lru",
+            "tag": "v0.4.0",
+            "published_at": "2026-11-27",
+            "url": "https://github.com/inference-lab/prefix-lru/releases/tag/v0.4.0",
+            "summary": "Zero-copy radix prefix pool with warm slot pinning across MLX reloads.",
+        },
+        {
+            "full_name": "gridcraft/zoom-pointer",
+            "tag": "v1.2.0",
+            "published_at": "2026-11-25",
+            "url": "https://github.com/gridcraft/zoom-pointer/releases/tag/v1.2.0",
+            "summary": "Adds subpixel CSS zoom compensation and pointer-capture lock tests.",
         },
     ],
     "queries_sent": [

@@ -25,6 +25,7 @@ HUBBAHUBBA_DAYS=14
 HUBBAHUBBA_TOP=8
 HUBBAHUBBA_SINCE=weekly
 HUBBAHUBBA_COOLDOWN_DAYS=30
+HUBBAHUBBA_STALE_DAYS=1
 HUBBAHUBBA_MAX_QUERIES=8
 HUBBAHUBBA_MAX_CANDIDATES=40
 HUBBAHUBBA_FETCH_READMES=1
@@ -34,6 +35,10 @@ HUBBAHUBBA_FILTER_SLOP=1
 
 # Optional: scan local git checkouts (works standalone without autodream, or merged)
 # HUBBAHUBBA_GIT_ROOTS=~/git/oss,~/work
+
+# Optional: scan recent human prompts directly from local Claude Code / OMP / Codex logs
+# HUBBAHUBBA_FROM_SESSIONS=1
+# HUBBAHUBBA_SESSION_ROOTS=~/.claude/projects,~/.omp/agent/sessions,~/.codex/sessions
 
 # Optional: watch extra GitHub repos in Release Radar (saved repos are always watched)
 # HUBBAHUBBA_WATCH_REPOS=owner/repo1,owner/repo2

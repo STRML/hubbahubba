@@ -66,6 +66,12 @@ def _source_overrides(args: argparse.Namespace) -> dict[str, object]:
     git_dirs = getattr(args, "from_git", None)
     if git_dirs:
         overrides["git_roots"] = tuple(Path(d).expanduser() for d in git_dirs)
+    if getattr(args, "from_sessions", False):
+        overrides["from_sessions"] = True
+    session_dirs = getattr(args, "session_dir", None)
+    if session_dirs:
+        overrides["session_roots"] = tuple(Path(d).expanduser() for d in session_dirs)
+        overrides["from_sessions"] = True
     if getattr(args, "no_hn", False):
         overrides["use_hn"] = False
     if getattr(args, "no_exclude_starred", False):
@@ -413,6 +419,17 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="Scan local git repositories under DIR (works standalone without autodream; repeatable)",
     )
+    p_run.add_argument(
+        "--from-sessions",
+        action="store_true",
+        help="Read recent human prompts directly from local Claude Code / OMP / Codex session JSONLs",
+    )
+    p_run.add_argument(
+        "--session-dir",
+        action="append",
+        metavar="DIR",
+        help="Explicit session JSONL directory to scan (implies --from-sessions; repeatable)",
+    )
     _add_engine_args(p_run)
     p_run.add_argument("--dry-run", action="store_true", help="Extract & sanitize queries only; no network calls")
     p_run.add_argument("--print-queries", action="store_true", help="Print sanitized outbound queries to stderr")
@@ -437,6 +454,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="DIR",
         help="Scan local git repositories under DIR (repeatable)",
+    )
+    p_ext.add_argument(
+        "--from-sessions",
+        action="store_true",
+        help="Read recent human prompts directly from local Claude Code / OMP / Codex session JSONLs",
+    )
+    p_ext.add_argument(
+        "--session-dir",
+        action="append",
+        metavar="DIR",
+        help="Explicit session JSONL directory to scan (implies --from-sessions; repeatable)",
     )
     _add_engine_args(p_ext)
     p_ext.add_argument("--out", help="Write profile JSON to path")

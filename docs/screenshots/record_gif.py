@@ -42,43 +42,47 @@ Set LoopOffset 0
 Set Theme {{ "name": "HubbaMidnight", "black": "#0d1117", "red": "#ff7b72", "green": "#3fb950", "yellow": "#d29922", "blue": "#58a6ff", "magenta": "#bc8cff", "cyan": "#39c5cf", "white": "#e6edf3", "brightBlack": "#6e7681", "brightRed": "#ffa198", "brightGreen": "#56d364", "brightYellow": "#e3b341", "brightBlue": "#79c0ff", "brightMagenta": "#d2a8ff", "brightCyan": "#56d4dd", "brightWhite": "#f0f6fc", "background": "#0d1117", "foreground": "#e6edf3", "selection": "#264f78", "cursor": "#39c5cf" }}
 
 Hide
-Type "HUBBAHUBBA_DIR={data_dir} {bin_path} browse"
+Type "HUBBAHUBBA_STALE_DAYS=0 HUBBAHUBBA_DIR={data_dir} {bin_path} browse --no-prompt"
 Enter
 Sleep 700ms
 Show
 
-# Card 1: Problem Solver (emerald -> cyan shimmer)
-Sleep 1700ms
+# Card 1: Problem Solver (emerald -> cyan shimmer + Show HN badge)
+Sleep 1600ms
+
+# Open Agent Eval Brief (e) — shown on screen & copied to clipboard
+Type "e"
+Sleep 1800ms
+Type "e"
+Sleep 400ms
 
 # Slide to Card 2: Interest Match (cyan -> indigo)
 Right
-Sleep 1400ms
+Sleep 1300ms
 
 # Save Card 2 (gold badge + toast)
 Type "s"
-Sleep 1200ms
+Sleep 1100ms
 
 # Slide to Card 3: Wildcard (violet -> pink)
 Right
-Sleep 1500ms
+Sleep 1300ms
 
 # Toggle Split List view and step up to saved Card 2
 Type "v"
-Sleep 1000ms
+Sleep 900ms
 Up
-Sleep 1300ms
+Sleep 1200ms
 
-# Open Profile & Outbound Privacy Audit view
+# Open Profile, Release Radar & Outbound Privacy Audit view
 Type "p"
-Sleep 1700ms
+Sleep 1900ms
 
 # Return cleanly to Deck Card 1 for seamless loop
 Type "p"
-Sleep 300ms
-Type "v"
 Sleep 250ms
 Type "1"
-Sleep 1100ms
+Sleep 1000ms
 
 Hide
 Type "q"

@@ -10,20 +10,20 @@
 
 **Find the GitHub repos you wish you had found yesterday.**
 
-`hubbahubba` reads your nightly [autodream](https://github.com/STRML/autodream) logs - or works standalone against your local git repos with `--from-git` - sees what you have been building and getting stuck on, and pulls trending GitHub and Show HN repositories that directly match your work inside an interactive terminal card browser.
+`hubbahubba` reads your nightly [autodream](https://github.com/STRML/autodream) logs - or works standalone against your local git repos (`--from-git`) and coding-agent transcripts (`--from-sessions`) - sees what you have been building and getting stuck on, and pulls trending GitHub and Show HN repositories that directly match your work inside an interactive terminal card browser.
 
-![hubbahubba browse interactive TUI animation: TrueColor gradient repo cards sliding smoothly, fit meter sweep, saving a repo, split list view, and profile drawer](docs/screenshots/tui.gif)
+![hubbahubba browse interactive TUI animation: TrueColor gradient repo cards sliding smoothly, Show HN badges, Eval Brief view, saving a repo, split list view, and Release Radar](docs/screenshots/tui.gif)
 
-*Slide through picks with `←`/`→`, press `Enter` to open, `r` for live README + file-tree inspection, `*` to star on GitHub, `e` to copy an agent evaluation brief, `s` to save, `x`/`d` to dismiss (`u` to undo), `v` for split list view, and `p` for your profile and Release Radar.*
+*Slide through picks with `←`/`→` or mouse clicks on tabs, pills, and list rows; press `Enter` to open, `n` for the HN thread, `r` for live README + file-tree inspection, `*` to star on GitHub, `e` to show and copy an agent evaluation brief, `s` to save, `x`/`d` to dismiss (`u` to undo), `v` for split list view, `p` for your profile and Release Radar, and `R` to refresh in place.*
 
 ## Why it beats scrolling GitHub Trending
 
 | | |
 |---|---|
-| Matched to your real bottlenecks | Picks repos against the bugs, dropped threads, WIP branches, and interests from your last 14 days of work - via `autodream` or standalone `--from-git ~/git`. |
+| Matched to your real bottlenecks | Picks repos against the bugs, dropped threads, WIP branches, and interests from your last 14 days of work - via `autodream`, standalone `--from-git ~/git`, or `--from-sessions` (Claude Code, OMP, Codex logs). |
 | Higher signal, less slop | Combines GitHub Trending, GitHub Search, and Show HN (with points and thread links), auto-excludes repos you already starred, filters out pure-Markdown awesome-lists, and drops any hallucinated name. |
 | Learns your taste | Saved repos, notes, and dismissal reasons feed directly into extraction and ranking so each run gets sharper. |
-| Actionable TUI | Inspect full READMEs and top-level file trees (`r`), star repos on GitHub (`*`), watch releases on saved repos, or copy a ready-made agent evaluation prompt (`e`) without leaving your terminal. |
+| Actionable TUI | Inspect full READMEs and top-level file trees (`r`, loaded asynchronously), star repos on GitHub (`*`), watch releases on saved repos, open and copy a ready-made agent evaluation brief (`e`), or refresh stale digests in place (`R`) without leaving your terminal. |
 | Built-in privacy firewall | Outbound queries are scrubbed locally before touching GitHub or HN - paths, emails, hostnames, tokens, `$USER`, local repo slugs, and your custom blocklist never leave the machine. |
 | Bring any model or local LLM | Works out of the box with `claude`, `omp`, `codex`, or any local command such as `ollama run qwen3`. Zero third-party Python dependencies. |
 
@@ -41,7 +41,7 @@ Run `hubbahubba run --dry-run` to preview your extracted profile, every sanitize
 
 ## Get started
 
-Requires Python 3.10+, any configured agent CLI (`claude`, `omp`, `codex`, or a local model command), and either nightly logs from [STRML/autodream](https://github.com/STRML/autodream) or local git checkouts (`--from-git`).
+Requires Python 3.10+, any configured agent CLI (`claude`, `omp`, `codex`, or a local model command), and at least one activity source: nightly logs from [STRML/autodream](https://github.com/STRML/autodream), local git checkouts (`--from-git`), or local coding-agent session logs (`--from-sessions`).
 
 ```bash
 git clone https://github.com/STRML/hubbahubba ~/git/oss/hubbahubba
@@ -49,7 +49,8 @@ cd ~/git/oss/hubbahubba
 ./install.sh --with-report-script    # symlinks ~/bin/hubbahubba, starter config, launchd job, autodream hook
 hubbahubba run --dry-run             # preview queries without hitting GitHub or HN
 hubbahubba run --tui                 # fetch, rank, and open the card browser
-hubbahubba run --from-git ~/git --tui  # standalone mode: scan local git repos without autodream
+hubbahubba run --from-git ~/git --tui        # standalone mode: scan local git repos without autodream
+hubbahubba run --from-sessions --tui         # standalone mode: scan Claude/OMP/Codex session prompts
 ```
 
 Save repos you want to revisit or dismiss noise so future runs learn your taste:

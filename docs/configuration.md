@@ -49,6 +49,8 @@ Or pass `--with-report-script` when running `./install.sh` to wire it up automat
 | `HUBBAHUBBA_EXCLUDE_STARRED` | `1` | Auto-exclude repos you already starred on GitHub |
 | `HUBBAHUBBA_FILTER_SLOP` | `1` | Filter out pure-Markdown awesome-lists and prompt-only repos |
 | `HUBBAHUBBA_GIT_ROOTS` | unset | Colon- or comma-separated directories of local git repos (standalone or merged with autodream) |
+| `HUBBAHUBBA_FROM_SESSIONS` | `0` | Read recent human prompts directly from local Claude Code, OMP, and Codex JSONL session logs |
+| `HUBBAHUBBA_SESSION_ROOTS` | auto-detected (`~/.claude/projects`, `~/.omp/agent/sessions`, `~/.codex/sessions`) | Colon- or comma-separated session log directories when `HUBBAHUBBA_FROM_SESSIONS=1` |
 | `HUBBAHUBBA_WATCH_REPOS` | unset | Extra `owner/repo` entries checked by Release Radar (saved repos are always checked) |
 | `HUBBAHUBBA_IGNORE_OWNERS` | unset | Comma-separated GitHub owners to exclude |
 | `HUBBAHUBBA_IGNORE_REPOS` | unset | Comma-separated `owner/repo` entries to exclude |
