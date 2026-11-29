@@ -110,6 +110,16 @@ class TestTUI(unittest.TestCase):
         compact = render_frame(state, 72, 22, now=10.50)
         self.assertEqual(len(compact.split("\r\n")), 22)
 
+        # Very tall terminal (portrait monitor): renders Digest Focus banner, full unclipped card, and Deck Overview
+        tall = render_frame(state, 124, 78, now=10.50)
+        self.assertEqual(len(tall.split("\r\n")), 78)
+        tall_plain = strip_ansi(tall)
+        self.assertIn("DIGEST FOCUS", tall_plain)
+        self.assertIn("DECK OVERVIEW", tall_plain)
+        self.assertIn("FOCUS SIGNALS", tall_plain)
+        self.assertIn("Early v0.3 release.", tall_plain)
+        self.assertNotIn("j/k scroll", tall_plain)
+
         # Split view
         state.view_mode = "split"
         split = render_frame(state, 110, 30, now=10.50)

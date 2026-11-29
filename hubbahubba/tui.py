@@ -357,7 +357,8 @@ def _render_card_lines(
     rec: dict[str, object],
     *,
     card_width: int,
-    card_height: int,
+    max_height: int,
+    min_height: int = 14,
     index: int,
     total: int,
     saved: bool,
@@ -442,10 +443,10 @@ def _render_card_lines(
             content.append(paint(line, fg=(203, 213, 225) if not muted else (100, 116, 139), italic=True))
         content.append("")
 
-    # Resolved matched problems & interests right inside the card!
+    # Resolved matched problems & interests right inside the card
     if matched and not muted:
         matched_rows: list[str] = []
-        for mid in matched[:3]:
+        for mid in matched[:4]:
             resolved = state.lookup_profile_item(mid)
             if resolved:
                 kind, title_txt = resolved
@@ -480,7 +481,10 @@ def _render_card_lines(
     while content and content[-1] == "":
         content.pop()
 
-    # Reserve 2 border lines + current header rows + 1 footer URL row
+    # Size card naturally to fit all content up to max_height (with 1 blank line above URL footer)
+    natural_height = 2 + len(body) + len(content) + 2
+    card_height = max(min(min_height, max_height), min(max_height, natural_height))
+
     max_content_rows = max(3, card_height - 2 - len(body) - 1)
     scroll = 0 if muted else max(0, min(state.card_scroll, max(0, len(content) - max_content_rows)))
     visible_content = content[scroll : scroll + max_content_rows]
@@ -625,6 +629,223 @@ def _render_footer(state: TUIState, width: int, now: float) -> list[str]:
     return [rule, pad_to(bar, width)]
 
 
+def _render_focus_banner(state: TUIState, card_width: int, total_width: int) -> list[str]:
+    """Compact digest context strip shown above the hero card on tall screens."""
+    digest = state.current_digest
+    corpus = digest.get("corpus") if isinstance(digest.get("corpus"), dict) else {}
+    profile = digest.get("profile") if isinstance(digest.get("profile"), dict) else {}
+    overview = str(digest.get("overview") or profile.get("summary") or "").strip()
+
+    inner = max(36, card_width - 4)
+    left_pad = " " * max(0, (total_width - card_width) // 2)
+
+    start = str(corpus.get("start_date") or "?")
+    end = str(corpus.get("end_date") or "?")
+    days = corpus.get("days_found", 0)
+    sessions = corpus.get("sessions_scanned", 0)
+    cands = digest.get("candidates_evaluated", 0)
+
+    title_left = paint("DIGEST FOCUS", fg=(56, 189, 248), bold=True)
+    meta_right = paint(f"{start} → {end} · {days}d · {sessions} sessions · {cands} candidates", fg=(100, 116, 139))
+    gap = inner - visible_len(title_left) - visible_len(meta_right)
+    header = f"{title_left}{' ' * max(2, gap)}{meta_right}" if gap >= 2 else title_left
+
+    content_rows = [header]
+    if overview:
+        for line in textwrap.wrap(re.sub(r"\s+", " ", overview), width=inner)[:2]:
+            content_rows.append(paint(line, fg=(203, 213, 225)))
+
+    border_col: RGB = (51, 65, 85)
+    out = [
+        pad_to(
+            left_pad + paint("╭" + "─" * (card_width - 2) + "╮", fg=border_col),
+            total_width,
+        )
+    ]
+    for row in content_rows:
+        clipped = slice_ansi_line(row, 0, inner) if visible_len(row) > inner else pad_to(row, inner)
+        out.append(
+            pad_to(
+                f"{left_pad}{paint('│', fg=border_col)} {clipped} {paint('│', fg=border_col)}",
+                total_width,
+            )
+        )
+    out.append(
+        pad_to(
+            left_pad + paint("╰" + "─" * (card_width - 2) + "╯", fg=border_col),
+            total_width,
+        )
+    )
+    return out
+
+
+def _render_deck_roster(
+    state: TUIState,
+    recs: list[dict[str, object]],
+    card_width: int,
+    total_width: int,
+    max_rows: int,
+) -> list[str]:
+    """Scannable deck list rendered beneath the hero card on tall screens."""
+    if max_rows < 4 or not recs:
+        return []
+    inner = max(36, card_width - 4)
+    left_pad = " " * max(0, (total_width - card_width) // 2)
+    border_col: RGB = (51, 65, 85)
+
+    max_items = max(1, max_rows - 3)
+    # Keep selected item inside visible window when roster has more rows than space
+    start = 0
+    if len(recs) > max_items:
+        start = max(0, min(state.selected_idx - max_items // 2, len(recs) - max_items))
+    visible = recs[start : start + max_items]
+
+    head_left = paint("DECK OVERVIEW", fg=(148, 163, 184), bold=True)
+    head_right = paint("press 1-9 or ←/→ to jump", fg=(100, 116, 139))
+    head_gap = inner - visible_len(head_left) - visible_len(head_right)
+    head_row = f"{head_left}{' ' * max(2, head_gap)}{head_right}" if head_gap >= 2 else head_left
+
+    out = [
+        pad_to(left_pad + paint("╭" + "─" * (card_width - 2) + "╮", fg=border_col), total_width),
+        pad_to(f"{left_pad}{paint('│', fg=border_col)} {pad_to(head_row, inner)} {paint('│', fg=border_col)}", total_width),
+    ]
+
+    for offset_idx, rec in enumerate(visible):
+        idx = start + offset_idx
+        bucket = str(rec.get("bucket") or "interest_match")
+        theme = BUCKET_THEMES.get(bucket, BUCKET_THEMES["interest_match"])
+        accent: RGB = theme["accent"]  # type: ignore[assignment]
+        short_tag = {"problem_solver": "PROB", "interest_match": "INT ", "wildcard": "WILD"}.get(bucket, "REPO")
+        name = str(rec.get("full_name") or "")
+        lang = str(rec.get("language") or "—")
+        stars = rec.get("stars")
+        stars_txt = f"★ {stars:,}" if isinstance(stars, int) and stars > 0 else ""
+        fit = rec.get("fit_score")
+        fit_txt = f"{fit}/10" if isinstance(fit, int) else "—"
+        saved = name.lower() in state.saved_repos
+        star_mark = "★" if saved else " "
+        selected = idx == state.selected_idx
+
+        right_cols = f"  {lang:<11}  {stars_txt:>9}  {fit_txt:>4}"
+        name_budget = max(14, inner - len(right_cols) - 12)
+        name_txt = truncate_plain(name, name_budget)
+
+        if selected:
+            row_body = (
+                paint("▌", fg=accent, bold=True)
+                + paint(f" {idx + 1} ", fg=(9, 13, 18), bg=accent, bold=True)
+                + paint(f" {short_tag} ", fg=accent, bg=(23, 37, 54), bold=True)
+                + paint(f"{star_mark}", fg=(250, 204, 21), bg=(23, 37, 54), bold=True)
+                + paint(pad_to(name_txt, name_budget), fg=(248, 250, 252), bg=(23, 37, 54), bold=True)
+                + paint(f"  {lang:<11}", fg=(148, 163, 184), bg=(23, 37, 54))
+                + paint(f"  {stars_txt:>9}", fg=(250, 204, 21), bg=(23, 37, 54), bold=True)
+                + paint(f"  {fit_txt:>4}", fg=accent, bg=(23, 37, 54), bold=True)
+            )
+        else:
+            row_body = (
+                paint("  ", fg=accent)
+                + paint(f"{idx + 1}  ", fg=(100, 116, 139))
+                + paint(f"{short_tag} ", fg=accent)
+                + paint(f"{star_mark}", fg=(250, 204, 21))
+                + paint(pad_to(name_txt, name_budget), fg=(203, 213, 225))
+                + paint(f"  {lang:<11}", fg=(100, 116, 139))
+                + paint(f"  {stars_txt:>9}", fg=(148, 163, 184))
+                + paint(f"  {fit_txt:>4}", fg=(148, 163, 184))
+            )
+        clipped = slice_ansi_line(row_body, 0, inner) if visible_len(row_body) > inner else pad_to(row_body, inner)
+        out.append(
+            pad_to(
+                f"{left_pad}{paint('│', fg=border_col)} {clipped} {paint('│', fg=border_col)}",
+                total_width,
+            )
+        )
+
+    out.append(
+        pad_to(left_pad + paint("╰" + "─" * (card_width - 2) + "╯", fg=border_col), total_width)
+    )
+    return out
+
+
+def _render_signals_panel(
+    state: TUIState,
+    active_rec: dict[str, object],
+    card_width: int,
+    total_width: int,
+    max_rows: int,
+) -> list[str]:
+    """Observed problems & interests panel for very tall screens; highlights active card matches."""
+    if max_rows < 5:
+        return []
+    profile = state.current_digest.get("profile")
+    if not isinstance(profile, dict):
+        return []
+    problems = [p for p in (profile.get("problems") or []) if isinstance(p, dict)]
+    interests = [i for i in (profile.get("interests") or []) if isinstance(i, dict)]
+    if not problems and not interests:
+        return []
+
+    matched_ids = {
+        str(m).strip()
+        for m in (active_rec.get("matched_ids") or [])
+        if isinstance(m, str) and m.strip()
+    }
+    bucket = str(active_rec.get("bucket") or "interest_match")
+    theme = BUCKET_THEMES.get(bucket, BUCKET_THEMES["interest_match"])
+    accent: RGB = theme["accent"]  # type: ignore[assignment]
+
+    inner = max(36, card_width - 4)
+    left_pad = " " * max(0, (total_width - card_width) // 2)
+    border_col: RGB = (51, 65, 85)
+
+    head_left = paint("FOCUS SIGNALS", fg=(148, 163, 184), bold=True)
+    head_right = paint("highlighted = matched by active card", fg=(100, 116, 139))
+    head_gap = inner - visible_len(head_left) - visible_len(head_right)
+    head_row = f"{head_left}{' ' * max(2, head_gap)}{head_right}" if head_gap >= 2 else head_left
+
+    items: list[tuple[str, str, str, bool]] = []
+    for prob in problems:
+        pid = str(prob.get("id") or "")
+        items.append(("PROB", pid, str(prob.get("title") or ""), pid in matched_ids))
+    for item in interests:
+        iid = str(item.get("id") or "")
+        items.append(("INT ", iid, str(item.get("topic") or ""), iid in matched_ids))
+
+    max_items = max(1, max_rows - 3)
+    out = [
+        pad_to(left_pad + paint("╭" + "─" * (card_width - 2) + "╮", fg=border_col), total_width),
+        pad_to(f"{left_pad}{paint('│', fg=border_col)} {pad_to(head_row, inner)} {paint('│', fg=border_col)}", total_width),
+    ]
+    for kind, item_id, title_txt, is_match in items[:max_items]:
+        title_budget = max(16, inner - 16)
+        short_title = truncate_plain(title_txt, title_budget)
+        if is_match:
+            tag_col = (248, 113, 113) if kind == "PROB" else (56, 189, 248)
+            row = (
+                paint("▸ ", fg=accent, bold=True)
+                + paint(f"{kind} ", fg=tag_col, bold=True)
+                + paint(f"{item_id:<7} ", fg=accent, bold=True)
+                + paint(short_title, fg=(248, 250, 252), bold=True)
+            )
+        else:
+            row = (
+                paint("  ", fg=(71, 85, 105))
+                + paint(f"{kind} ", fg=(100, 116, 139))
+                + paint(f"{item_id:<7} ", fg=(71, 85, 105))
+                + paint(short_title, fg=(100, 116, 139))
+            )
+        clipped = slice_ansi_line(row, 0, inner) if visible_len(row) > inner else pad_to(row, inner)
+        out.append(
+            pad_to(
+                f"{left_pad}{paint('│', fg=border_col)} {clipped} {paint('│', fg=border_col)}",
+                total_width,
+            )
+        )
+    out.append(
+        pad_to(left_pad + paint("╰" + "─" * (card_width - 2) + "╯", fg=border_col), total_width)
+    )
+    return out
+
+
 def _render_carousel_body(state: TUIState, width: int, height: int, now: float) -> list[str]:
     recs = state.visible_recs()
     if not recs:
@@ -648,16 +869,22 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
     prog = state.anim_progress(now)
     eased = ease_out_cubic(prog)
 
-    card_h = max(14, min(height - 1, 26))
     show_peeks = width >= 112 and len(recs) > 1
-    card_w = min(92, width - (22 if show_peeks else 4))
+    card_w = min(96, width - (22 if show_peeks else 4))
     card_w = max(56, min(card_w, width - 2))
+
+    # On tall screens (>=42 body rows), show a Digest Focus header strip and a Deck Overview roster below.
+    tall_mode = height >= 42
+    focus_banner = _render_focus_banner(state, card_w, width) if tall_mode else []
+    roster_reserve = min(len(recs) + 4, max(7, height // 4)) if (tall_mode and len(recs) > 1) else 0
+    card_max_h = max(16, height - len(focus_banner) - roster_reserve - (3 if tall_mode else 1))
 
     is_saved = str(rec.get("full_name") or "").lower() in state.saved_repos
     main_card = _render_card_lines(
         rec,
         card_width=card_w,
-        card_height=card_h,
+        max_height=card_max_h,
+        min_height=min(22, card_max_h),
         index=state.selected_idx,
         total=len(recs),
         saved=is_saved,
@@ -666,6 +893,7 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
         shimmer_phase=state.shimmer_phase,
         muted=False,
     )
+    actual_h = len(main_card)
 
     # Slide animation offset: starts shifted by +-slide_dist and eases smoothly to 0
     slide_dist = min(22, max(8, card_w // 4))
@@ -677,6 +905,7 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
     peek_w = 0
     if show_peeks:
         peek_w = max(6, (width - card_w - 4) // 2)
+        peek_h = max(12, actual_h - 2)
         prev_idx = (state.selected_idx - 1) % len(recs)
         next_idx = (state.selected_idx + 1) % len(recs)
         prev_rec = recs[prev_idx]
@@ -684,7 +913,8 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
         left_full = _render_card_lines(
             prev_rec,
             card_width=card_w,
-            card_height=card_h - 2,
+            max_height=peek_h,
+            min_height=peek_h,
             index=prev_idx,
             total=len(recs),
             saved=str(prev_rec.get("full_name") or "").lower() in state.saved_repos,
@@ -696,7 +926,8 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
         right_full = _render_card_lines(
             next_rec,
             card_width=card_w,
-            card_height=card_h - 2,
+            max_height=peek_h,
+            min_height=peek_h,
             index=next_idx,
             total=len(recs),
             saved=str(next_rec.get("full_name") or "").lower() in state.saved_repos,
@@ -708,30 +939,58 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
         left_peek = [slice_ansi_line(line, max(0, card_w - peek_w), peek_w) for line in left_full]
         right_peek = [slice_ansi_line(line, 0, peek_w) for line in right_full]
 
-    actual_h = len(main_card)
-    top_pad = max(0, (height - actual_h) // 2)
-    rows: list[str] = [" " * width] * top_pad
-
+    card_rows: list[str] = []
     for row_idx in range(actual_h):
         card_line = main_card[row_idx]
         if offset != 0:
-            # Render sliding card clipped cleanly to viewport
             target_x = (width - card_w) // 2 + offset
             if target_x >= 0:
                 vis_w = max(0, width - target_x)
                 composed = (" " * target_x) + slice_ansi_line(card_line, 0, vis_w)
             else:
                 composed = slice_ansi_line(card_line, -target_x, width)
-            rows.append(pad_to(composed, width))
+            card_rows.append(pad_to(composed, width))
         elif show_peeks and left_peek is not None and right_peek is not None:
             l_str = left_peek[row_idx - 1] if 1 <= row_idx <= len(left_peek) else (" " * peek_w)
             r_str = right_peek[row_idx - 1] if 1 <= row_idx <= len(right_peek) else (" " * peek_w)
             mid_gap = max(1, (width - card_w - 2 * peek_w) // 2)
             composed = f"{pad_to(l_str, peek_w)}{' ' * mid_gap}{card_line}{' ' * mid_gap}{r_str}"
-            rows.append(pad_to(slice_ansi_line(composed, 0, width), width))
+            card_rows.append(pad_to(slice_ansi_line(composed, 0, width), width))
         else:
             left_pad = max(0, (width - card_w) // 2)
-            rows.append(pad_to((" " * left_pad) + card_line, width))
+            card_rows.append(pad_to((" " * left_pad) + card_line, width))
+
+    remaining = height - len(focus_banner) - len(card_rows)
+    roster_rows: list[str] = []
+    if tall_mode and len(recs) > 1 and remaining >= 6:
+        roster_rows = _render_deck_roster(state, recs, card_w, width, max_rows=min(len(recs) + 3, remaining - 2))
+
+    remaining_after_roster = remaining - len(roster_rows)
+    signals_rows: list[str] = []
+    if tall_mode and remaining_after_roster >= 8:
+        signals_rows = _render_signals_panel(
+            state, rec, card_w, width, max_rows=remaining_after_roster - 3
+        )
+
+    slack = max(0, height - len(focus_banner) - len(card_rows) - len(roster_rows) - len(signals_rows))
+    if tall_mode:
+        top_pad = min(2, slack // 5)
+        gap_top = min(2, max(1, (slack - top_pad) // 4)) if focus_banner else 0
+        gap_mid = min(2, max(1, (slack - top_pad - gap_top) // 3)) if roster_rows else 0
+        gap_bot = min(2, max(1, (slack - top_pad - gap_top - gap_mid) // 2)) if signals_rows else 0
+        rows = (
+            ([" " * width] * top_pad)
+            + focus_banner
+            + ([" " * width] * gap_top)
+            + card_rows
+            + ([" " * width] * gap_mid)
+            + roster_rows
+            + ([" " * width] * gap_bot)
+            + signals_rows
+        )
+    else:
+        top_pad = slack // 2
+        rows = ([" " * width] * top_pad) + card_rows
 
     while len(rows) < height:
         rows.append(" " * width)
@@ -786,11 +1045,11 @@ def _render_split_body(state: TUIState, width: int, height: int, now: float) -> 
         left_rows.append(" " * list_w)
 
     rec = recs[state.selected_idx]
-    card_h = max(14, min(height, 26))
     right_rows = _render_card_lines(
         rec,
         card_width=detail_w,
-        card_height=card_h,
+        max_height=height,
+        min_height=min(20, height),
         index=state.selected_idx,
         total=len(recs),
         saved=str(rec.get("full_name") or "").lower() in state.saved_repos,
