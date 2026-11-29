@@ -132,4 +132,4 @@ EOF
   fi
 fi
 
-echo "Done. Run '$DEST_BIN status' to verify omp-vault and autodream paths."
+echo "Done. Run '$DEST_BIN status' to verify your agent engine and autodream paths."

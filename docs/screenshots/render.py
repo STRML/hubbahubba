@@ -51,6 +51,7 @@ BG_COLORS = {
 
 MOCK_DIGEST = {
     "date": "2026-11-28",
+    "engine": "claude (sonnet)",
     "corpus": {
         "start_date": "2026-11-15",
         "end_date": "2026-11-28",
@@ -142,6 +143,7 @@ MOCK_DIGEST = {
 
 MOCK_DRY_RUN = {
     "date": "2026-11-28",
+    "engine": "claude (sonnet)",
     "corpus": MOCK_DIGEST["corpus"],
     "profile": MOCK_DIGEST["profile"],
     "queries_sent": MOCK_DIGEST["queries_sent"],

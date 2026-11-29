@@ -1,13 +1,24 @@
 # hubbahubba configuration (plain KEY=value; env vars always win)
 # Installed at ~/.claude/hubbahubba/config
 
-# Where cc-autodream writes findings/ and dreams/
+# Where autodream writes findings/ and dreams/
 AUTODREAM_DIR=~/.claude/autodream
 DREAMS_DIR=~/.claude/dreams
 
-# Must be omp-vault (hubbahubba refuses cloud CLI fallbacks)
-# HUBBAHUBBA_VAULT_BIN=~/bin/omp-vault
-HUBBAHUBBA_VAULT_TIMEOUT=300
+# Agent harness & model configuration
+# Built-in presets: claude (default), omp, codex, command
+HUBBAHUBBA_ENGINE=claude
+# HUBBAHUBBA_MODEL=claude-sonnet-4-6
+# Optional per-stage model overrides:
+# HUBBAHUBBA_EXTRACT_MODEL=claude-haiku-4-5
+# HUBBAHUBBA_RANK_MODEL=claude-sonnet-4-6
+# Optional custom binary path or extra CLI flags:
+# HUBBAHUBBA_AGENT_BIN=/path/to/custom-cli
+# HUBBAHUBBA_AGENT_ARGS=--thinking low
+# Or bypass presets entirely with a custom command template ({prompt_file} or stdin):
+# HUBBAHUBBA_AGENT_CMD="ollama run qwen3"
+# HUBBAHUBBA_AGENT_CMD="my-local-agent -p @{prompt_file}"
+HUBBAHUBBA_TIMEOUT=300
 
 # Lookback & ranking knobs
 HUBBAHUBBA_DAYS=14

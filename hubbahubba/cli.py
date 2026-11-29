@@ -11,6 +11,7 @@ import sys
 
 from . import __version__
 from .config import Config, load_config
+from .engine import EngineError, KNOWN_ENGINES, resolve_engine
 from .pipeline import PipelineError, run_pipeline, stage_extract, stage_fetch, stage_rank
 from .render import render_digest_markdown, render_report_script_summary
 from .state import StateStore, write_json_atomic
@@ -23,7 +24,6 @@ from .tty import (
     render_status_rich,
     should_use_rich,
 )
-from .vault import VaultError, resolve_vault_bin
 
 
 def _parse_date(raw: str | None) -> date | None:
@@ -42,12 +42,24 @@ def _latest_digest_path(digests_dir: Path, ext: str = ".json") -> Path | None:
     return matches[0] if matches else None
 
 
+def _engine_overrides(args: argparse.Namespace) -> dict[str, object]:
+    overrides: dict[str, object] = {}
+    if getattr(args, "engine", None):
+        overrides["engine"] = args.engine
+    if getattr(args, "model", None):
+        overrides["model"] = args.model
+    if getattr(args, "agent_cmd", None):
+        overrides["agent_cmd"] = args.agent_cmd
+    return overrides
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     overrides: dict[str, object] = {
         "lookback_days": args.days,
         "top_n": args.top,
         "trending_since": args.since,
         "fetch_readmes": False if args.no_readme else None,
+        **_engine_overrides(args),
     }
     config = load_config(overrides=overrides)
     as_of = _parse_date(args.date)
@@ -101,7 +113,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_extract(args: argparse.Namespace) -> int:
-    config = load_config(overrides={"lookback_days": args.days})
+    config = load_config(overrides={"lookback_days": args.days, **_engine_overrides(args)})
     bundle = stage_extract(config, as_of=_parse_date(args.date), save_artifact=args.out is None)
     if args.out:
         write_json_atomic(Path(args.out), bundle)
@@ -133,7 +145,7 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
 
 
 def _cmd_rank(args: argparse.Namespace) -> int:
-    config = load_config(overrides={"top_n": args.top})
+    config = load_config(overrides={"top_n": args.top, **_engine_overrides(args)})
     profile_bundle = json.loads(Path(args.profile).read_text(encoding="utf-8"))
     candidates_bundle = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
     digest = stage_rank(
@@ -236,15 +248,18 @@ def _cmd_saved(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    config = load_config()
+    config = load_config(overrides=_engine_overrides(args))
     try:
-        resolved_vault = str(resolve_vault_bin(config))
-        vault_ok = True
-        vault_err = ""
-    except VaultError as exc:
-        resolved_vault = str(config.vault_bin)
-        vault_ok = False
-        vault_err = str(exc)
+        spec = resolve_engine(config)
+        engine_ok = True
+        engine_err = ""
+        engine_label = spec.label
+        engine_exe = spec.executable
+    except EngineError as exc:
+        engine_ok = False
+        engine_err = str(exc)
+        engine_label = config.engine
+        engine_exe = str(config.agent_bin or config.agent_cmd or config.engine)
 
     latest = _latest_digest_path(config.digests_dir, ext=".md")
     counts = StateStore(config.state_dir).counts()
@@ -255,9 +270,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "dreams_dir": str(config.dreams_dir),
         "dreams_dir_exists": config.dreams_dir.is_dir(),
         "data_dir": str(config.data_dir),
-        "vault_bin": resolved_vault,
-        "vault_ok": vault_ok,
-        "vault_error": vault_err,
+        "engine": config.engine,
+        "engine_label": engine_label,
+        "engine_executable": engine_exe,
+        "engine_ok": engine_ok,
+        "engine_error": engine_err,
         "latest_digest": str(latest) if latest else None,
         "state": counts,
     }
@@ -266,19 +283,19 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return 0
     if should_use_rich(sys.stdout, plain=args.plain, force_color=args.color):
         print(render_status_rich(info, color=True), end="")
-        return 0 if vault_ok else 1
+        return 0 if engine_ok else 1
 
     print(f"hubbahubba {__version__}")
     print(f"  autodream dir : {config.autodream_dir} ({'ok' if info['autodream_dir_exists'] else 'missing'})")
     print(f"  dreams dir    : {config.dreams_dir} ({'ok' if info['dreams_dir_exists'] else 'missing'})")
     print(f"  data dir      : {config.data_dir}")
-    print(f"  omp-vault     : {resolved_vault} ({'ok' if vault_ok else 'ERROR: ' + vault_err})")
+    print(f"  agent engine  : {engine_label} ({engine_exe}) ({'ok' if engine_ok else 'ERROR: ' + engine_err})")
     print(f"  latest digest : {info['latest_digest'] or 'none'}")
     print(
         f"  state         : {counts['seen_unique']} seen, "
         f"{counts['dismissed']} dismissed, {counts['saved']} saved"
     )
-    return 0 if vault_ok else 1
+    return 0 if engine_ok else 1
 
 
 def _cmd_report_script(args: argparse.Namespace) -> int:
@@ -312,10 +329,23 @@ def _cmd_report_script(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_engine_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--engine",
+        choices=KNOWN_ENGINES,
+        help="Agent harness preset (claude, omp, codex, command)",
+    )
+    subparser.add_argument("--model", help="Model ID passed to the configured harness")
+    subparser.add_argument(
+        "--agent-cmd",
+        help="Custom command template (use {prompt_file} or read prompt from stdin)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hubbahubba",
-        description="Suggest trending GitHub repositories from nightly autodream logs using omp-vault.",
+        description="Suggest trending GitHub repositories from nightly autodream logs.",
     )
     parser.add_argument("--version", action="version", version=f"hubbahubba {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -325,6 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--top", type=int, help="Max repositories to recommend")
     p_run.add_argument("--since", choices=("daily", "weekly", "monthly"), help="GitHub Trending window")
     p_run.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    _add_engine_args(p_run)
     p_run.add_argument("--dry-run", action="store_true", help="Extract & sanitize queries only; no GitHub network calls")
     p_run.add_argument("--print-queries", action="store_true", help="Print sanitized outbound queries to stderr")
     p_run.add_argument("--force", action="store_true", help="Rebuild even if today's digest exists")
@@ -335,9 +366,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--open", action="store_true", help="Open generated digest via HUBBAHUBBA_OPEN")
     p_run.set_defaults(func=_cmd_run)
 
-    p_ext = sub.add_parser("extract", help="Stage 1+2: extract profile & sanitized queries via omp-vault")
+    p_ext = sub.add_parser("extract", help="Stage 1+2: extract profile & sanitized queries via configured agent")
     p_ext.add_argument("--days", type=int, help="Trailing autodream days to analyze")
     p_ext.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    _add_engine_args(p_ext)
     p_ext.add_argument("--out", help="Write profile JSON to path")
     p_ext.set_defaults(func=_cmd_extract)
 
@@ -349,11 +381,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--out", help="Write candidates JSON to path")
     p_fetch.set_defaults(func=_cmd_fetch)
 
-    p_rank = sub.add_parser("rank", help="Stage 4+5: rank candidates via omp-vault and render digest")
+    p_rank = sub.add_parser("rank", help="Stage 4+5: rank candidates via configured agent and render digest")
     p_rank.add_argument("--profile", required=True, help="Path to profile JSON from extract")
     p_rank.add_argument("--candidates", required=True, help="Path to candidates JSON from fetch")
     p_rank.add_argument("--top", type=int, help="Max repositories to recommend")
     p_rank.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    _add_engine_args(p_rank)
     p_rank.add_argument("--no-record-seen", action="store_true", help="Do not update seen cooldown ledger")
     p_rank.add_argument("--json", action="store_true", help="Print JSON output instead of formatted digest")
     p_rank.add_argument("--plain", "--markdown", dest="plain", action="store_true", help="Emit plain Markdown without ANSI colors")
@@ -383,13 +416,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_saved.add_argument("--color", action="store_true", help="Force rich ANSI output")
     p_saved.set_defaults(func=_cmd_saved)
 
-    p_status = sub.add_parser("status", help="Show environment, omp-vault, and state status")
+    p_status = sub.add_parser("status", help="Show environment, agent engine, and state status")
+    _add_engine_args(p_status)
     p_status.add_argument("--json", action="store_true")
     p_status.add_argument("--plain", action="store_true", help="Plain text output without ANSI colors")
     p_status.add_argument("--color", action="store_true", help="Force rich ANSI output")
     p_status.set_defaults(func=_cmd_status)
 
-    p_rs = sub.add_parser("report-script", help="Emit compact digest summary for cc-autodream report-scripts.conf")
+    p_rs = sub.add_parser("report-script", help="Emit compact digest summary for autodream report-scripts.conf")
     p_rs.add_argument("--max-age-days", type=int, default=3, help="Warn if latest digest is older than N days")
     p_rs.add_argument("--top", type=int, default=5, help="Max repos to include")
     p_rs.set_defaults(func=_cmd_report_script)
@@ -402,6 +436,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (VaultError, PipelineError, ValueError) as exc:
+    except (EngineError, PipelineError, ValueError) as exc:
         print(f"hubbahubba: error: {exc}", file=sys.stderr)
         return 1

@@ -8,14 +8,14 @@ import os
 from pathlib import Path
 from typing import Callable, ContextManager
 
-from .autodream import Corpus, collect_corpus, render_corpus_for_vault
+from .autodream import Corpus, collect_corpus, render_corpus
 from .config import Config
+from .engine import resolve_engine, run_agent_json
 from .github import CandidateRepo, GitHubClient, fetch_candidates
 from .prompts import build_extract_prompt, build_rank_prompt
 from .render import render_digest_markdown
 from .sanitize import SanitizedQuery, normalize_language, sanitize_queries
 from .state import StateStore, write_atomic, write_json_atomic
-from .vault import run_vault_json
 
 
 class PipelineError(RuntimeError):
@@ -43,9 +43,10 @@ def stage_extract(
     as_of: date | None = None,
     save_artifact: bool = True,
 ) -> dict[str, object]:
-    """Stages 1 & 2: collect autodream corpus -> omp-vault extract -> sanitize outbound queries."""
+    """Stages 1 & 2: collect autodream corpus -> agent extract -> sanitize outbound queries."""
     today = as_of or date.today()
     run_date = today.isoformat()
+    spec = resolve_engine(config, stage_model=config.extract_model)
 
     corpus = collect_corpus(
         config.autodream_dir,
@@ -64,15 +65,16 @@ def stage_extract(
             f"under {config.autodream_dir} or {config.dreams_dir}."
         )
 
-    corpus_text = render_corpus_for_vault(corpus, max_bytes=config.max_corpus_bytes)
+    corpus_text = render_corpus(corpus, max_bytes=config.max_corpus_bytes)
     extract_prompt = build_extract_prompt(
         corpus_text, max_queries=config.max_search_queries
     )
-    profile = run_vault_json(
+    profile = run_agent_json(
         extract_prompt,
         config,
         required_keys=("interests", "problems", "search_queries"),
         stage_name="extract",
+        stage_model=config.extract_model,
     )
 
     extra_blocked = set(config.block_terms)
@@ -101,6 +103,7 @@ def stage_extract(
 
     bundle: dict[str, object] = {
         "date": run_date,
+        "engine": spec.label,
         "corpus": _corpus_meta(corpus),
         "profile": profile,
         "sanitized_queries": [
@@ -261,13 +264,14 @@ def stage_rank(
     record_seen: bool = True,
     save_artifact: bool = True,
 ) -> dict[str, object]:
-    """Stages 4 & 5: omp-vault ranks candidates -> validate -> persist digest + seen ledger."""
+    """Stages 4 & 5: agent ranks candidates -> validate -> persist digest + seen ledger."""
     today = as_of or date.today()
     run_date = str(
         candidates_bundle.get("date")
         or profile_bundle.get("date")
         or today.isoformat()
     )
+    spec = resolve_engine(config, stage_model=config.rank_model)
 
     profile = profile_bundle.get("profile")
     if not isinstance(profile, dict):
@@ -283,11 +287,12 @@ def stage_rank(
 
     if candidates:
         rank_prompt = build_rank_prompt(profile, candidates, top_n=config.top_n)
-        ranked = run_vault_json(
+        ranked = run_agent_json(
             rank_prompt,
             config,
             required_keys=("recommendations",),
             stage_name="rank",
+            stage_model=config.rank_model,
         )
         overview = str(ranked.get("overview") or "").strip()
         recommendations, dropped = _validate_recommendations(
@@ -302,6 +307,7 @@ def stage_rank(
 
     digest: dict[str, object] = {
         "date": run_date,
+        "engine": spec.label,
         "corpus": profile_bundle.get("corpus") or {},
         "profile": profile,
         "overview": overview,
@@ -363,13 +369,21 @@ def run_pipeline(
         notify(f"Using cached digest for {run_date} (pass --force to rebuild).")
         return cached
 
+    extract_spec = resolve_engine(config, stage_model=config.extract_model)
+    rank_spec = resolve_engine(config, stage_model=config.rank_model)
+
     total_stages = 1 if dry_run else 3
-    with enter_stage(1, total_stages, "Collecting autodream corpus & extracting profile via omp-vault"):
+    with enter_stage(
+        1,
+        total_stages,
+        f"Collecting autodream corpus & extracting profile via {extract_spec.label}",
+    ):
         profile_bundle = stage_extract(config, as_of=today, save_artifact=not dry_run)
 
     if dry_run:
         return {
             "date": run_date,
+            "engine": extract_spec.label,
             "dry_run": True,
             "corpus": profile_bundle["corpus"],
             "profile": profile_bundle["profile"],
@@ -388,7 +402,7 @@ def run_pipeline(
         )
 
     c_count = len(candidates_bundle["candidates"])
-    with enter_stage(3, total_stages, f"Ranking {c_count} candidates via omp-vault"):
+    with enter_stage(3, total_stages, f"Ranking {c_count} candidates via {rank_spec.label}"):
         digest = stage_rank(
             config, profile_bundle, candidates_bundle, as_of=today, record_seen=True, save_artifact=True
         )

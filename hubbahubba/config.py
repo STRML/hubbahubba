@@ -1,6 +1,6 @@
 """Configuration loading for hubbahubba.
 
-Supports plain KEY=value config files (same convention as cc-autodream) with
+Supports plain KEY=value config files (same convention as autodream) with
 environment variables always taking precedence.
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-import shutil
 
 
 def _parse_config_file(path: Path) -> dict[str, str]:
@@ -69,23 +68,20 @@ def _parse_csv(raw: str | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
-def _default_vault_bin() -> Path:
-    found = shutil.which("omp-vault")
-    if found:
-        return Path(found)
-    home_bin = Path.home() / "bin" / "omp-vault"
-    return home_bin
-
-
 @dataclass(frozen=True)
 class Config:
     autodream_dir: Path
     dreams_dir: Path
     data_dir: Path
     config_path: Path
-    vault_bin: Path
-    allow_custom_vault: bool = False
-    vault_timeout: int = 300
+    engine: str = "claude"
+    agent_bin: Path | None = None
+    agent_cmd: str | None = None
+    agent_args: str | None = None
+    model: str | None = None
+    extract_model: str | None = None
+    rank_model: str | None = None
+    agent_timeout: int = 300
     lookback_days: int = 14
     max_corpus_bytes: int = 48000
     top_n: int = 8
@@ -146,11 +142,14 @@ def load_config(
         get("DREAMS_DIR", str(home / ".claude" / "dreams")) or ""
     ).expanduser()
 
-    vault_raw = get("HUBBAHUBBA_VAULT_BIN") or get("VAULT_BIN")
-    if vault_raw:
-        vault_bin = Path(vault_raw).expanduser()
-    else:
-        vault_bin = _default_vault_bin()
+    engine = (get("HUBBAHUBBA_ENGINE", "claude") or "claude").strip().lower()
+    agent_bin_raw = get("HUBBAHUBBA_AGENT_BIN")
+    agent_bin = Path(agent_bin_raw).expanduser() if agent_bin_raw else None
+    agent_cmd = get("HUBBAHUBBA_AGENT_CMD")
+    agent_args = get("HUBBAHUBBA_AGENT_ARGS")
+    model = get("HUBBAHUBBA_MODEL")
+    extract_model = get("HUBBAHUBBA_EXTRACT_MODEL")
+    rank_model = get("HUBBAHUBBA_RANK_MODEL")
 
     since = (get("HUBBAHUBBA_SINCE", "weekly") or "weekly").strip().lower()
     if since not in ("daily", "weekly", "monthly"):
@@ -167,9 +166,14 @@ def load_config(
         dreams_dir=dreams_dir,
         data_dir=data_dir,
         config_path=config_path,
-        vault_bin=vault_bin,
-        allow_custom_vault=_parse_bool(get("HUBBAHUBBA_ALLOW_CUSTOM_VAULT"), False),
-        vault_timeout=_parse_int(get("HUBBAHUBBA_VAULT_TIMEOUT"), 300, minimum=10),
+        engine=engine,
+        agent_bin=agent_bin,
+        agent_cmd=agent_cmd,
+        agent_args=agent_args,
+        model=model,
+        extract_model=extract_model,
+        rank_model=rank_model,
+        agent_timeout=_parse_int(get("HUBBAHUBBA_TIMEOUT"), 300, minimum=10),
         lookback_days=_parse_int(get("HUBBAHUBBA_DAYS"), 14, minimum=1),
         max_corpus_bytes=_parse_int(
             get("HUBBAHUBBA_MAX_CORPUS_BYTES"), 48000, minimum=4096

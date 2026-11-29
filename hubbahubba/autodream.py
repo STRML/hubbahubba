@@ -540,7 +540,7 @@ def collect_corpus(
     )
 
 
-def render_corpus_for_vault(corpus: Corpus, max_bytes: int = 48000) -> str:
+def render_corpus(corpus: Corpus, max_bytes: int = 48000) -> str:
     """Render a compact, high-signal corpus summary bounded to max_bytes."""
     sections: list[str] = []
 

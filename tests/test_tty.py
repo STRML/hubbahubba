@@ -16,6 +16,7 @@ from hubbahubba.tty import (
 
 SAMPLE_DIGEST = {
     "date": "2026-11-28",
+    "engine": "claude (sonnet)",
     "corpus": {
         "start_date": "2026-11-15",
         "end_date": "2026-11-28",
@@ -106,6 +107,7 @@ class TestTTYRenderer(unittest.TestCase):
         dry = render_dry_run_rich(
             {
                 "date": "2026-11-28",
+                "engine": "claude (sonnet)",
                 "corpus": SAMPLE_DIGEST["corpus"],
                 "profile": SAMPLE_DIGEST["profile"],
                 "queries_sent": SAMPLE_DIGEST["queries_sent"],
@@ -125,9 +127,11 @@ class TestTTYRenderer(unittest.TestCase):
                 "dreams_dir": "/tmp/dr",
                 "dreams_dir_exists": True,
                 "data_dir": "/tmp/hh",
-                "vault_bin": "/Users/dev/bin/omp-vault",
-                "vault_ok": True,
-                "vault_error": "",
+                "engine": "claude",
+                "engine_label": "claude (sonnet)",
+                "engine_executable": "/usr/local/bin/claude",
+                "engine_ok": True,
+                "engine_error": "",
                 "latest_digest": None,
                 "state": {"seen_unique": 3, "saved": 1, "dismissed": 2},
             },

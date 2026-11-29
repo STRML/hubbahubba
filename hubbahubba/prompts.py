@@ -1,4 +1,4 @@
-"""Prompts for the two air-gapped omp-vault stages (extract and rank)."""
+"""Prompts for the two agent stages (extract and rank)."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import json
 
 
 def build_extract_prompt(corpus_text: str, max_queries: int = 8) -> str:
-    return f"""You are a private local analyst running inside an air-gapped vault.
-Analyze the user's recent nightly autodream activity corpus below and identify:
+    return f"""You are a technical analyst summarizing a developer's recent coding activity.
+Analyze the nightly autodream activity corpus below and identify:
 1. Their core technical interests (what they are actively building, exploring, or deferring as ideas).
 2. Their concrete, recurring technical problems, blockers, and friction points (especially open/dropped threads and repeated findings).
 3. Up to {max_queries} DE-IDENTIFIED, generic GitHub search queries that could surface trending open-source repositories capable of helping with those problems or interests.
@@ -84,14 +84,14 @@ def build_rank_prompt(
     profile_json = json.dumps(profile, indent=2, ensure_ascii=False)
     candidates_json = json.dumps(compact_candidates, indent=2, ensure_ascii=False)
 
-    return f"""You are a private local curator running inside an air-gapped vault.
-Given the user's extracted interests & problems and a list of trending/rising public GitHub repositories, select the up to {top_n} repositories that would genuinely help this user the most.
+    return f"""You are a technical curator matching trending open-source repositories to a developer's real work.
+Given the extracted interests & problems and a list of trending/rising public GitHub repositories, select the up to {top_n} repositories that would genuinely help this developer the most.
 
 SELECTION RULES:
 - You MUST ONLY pick `full_name` values that appear verbatim in the CANDIDATES list below. Never invent or modify a repository name.
-- Prioritize repositories that directly solve or shed light on one of the user's concrete `problems` (`bucket: "problem_solver"`), followed by strong `interests` matches (`bucket: "interest_match"`), and at most 1-2 genuinely clever trending discoveries (`bucket: "wildcard"`).
-- Reject generic tutorials, low-signal wrappers, unrelated hype repos, or baseline tools the user already clearly uses.
-- Be honest and specific in `why_it_helps`: name the exact user problem or interest and explain concretely what the repo provides (using its description/README excerpt).
+- Prioritize repositories that directly solve or shed light on one of the concrete `problems` (`bucket: "problem_solver"`), followed by strong `interests` matches (`bucket: "interest_match"`), and at most 1-2 genuinely clever trending discoveries (`bucket: "wildcard"`).
+- Reject generic tutorials, low-signal wrappers, unrelated hype repos, or baseline tools the developer clearly already uses.
+- Be honest and specific in `why_it_helps`: name the exact problem or interest and explain concretely what the repo provides (using its description/README excerpt).
 - If fewer than {top_n} candidates are genuinely relevant, return fewer rather than padding with weak matches.
 
 Return ONLY a single valid JSON object (no markdown fences, no commentary) matching this exact schema:
@@ -103,7 +103,7 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary) match
       "fit_score": 9,
       "bucket": "problem_solver|interest_match|wildcard",
       "matched_ids": ["prob-1", "int-2"],
-      "why_it_helps": "2-3 concrete sentences tying this repo to the user's specific problem or interest",
+      "why_it_helps": "2-3 concrete sentences tying this repo to the specific problem or interest",
       "how_to_try": "1 concrete next step or thing to inspect in the repo",
       "caveat": "1 short honest caveat (maturity, license, overlap, scope) or empty string"
     }}

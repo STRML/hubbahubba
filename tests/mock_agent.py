@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic mock omp-vault executable for offline tests."""
+"""Deterministic mock agent CLI for offline tests.
+
+Supports both stdin prompts (claude, codex, custom stdin commands) and
+@prompt_file / positional file prompts (omp, custom file templates).
+"""
 
 from __future__ import annotations
 
@@ -9,28 +13,30 @@ from pathlib import Path
 import sys
 
 
-def main(argv: list[str]) -> int:
-    # Verify required safety flags are always passed by vault.py.
-    required_flags = {"-p", "--no-session", "--no-tools", "--no-extensions", "--no-skills"}
-    missing = required_flags - set(argv)
-    if missing:
-        print(f"mock_vault: missing required flags: {sorted(missing)}", file=sys.stderr)
-        return 2
-
-    prompt_file: Path | None = None
+def _read_prompt(argv: list[str]) -> str:
     for arg in argv:
+        if "AUTODREAM CORPUS" in arg or "USER PROFILE" in arg:
+            print("mock_agent: private prompt must never be passed directly in argv", file=sys.stderr)
+            raise SystemExit(3)
         if arg.startswith("@"):
-            prompt_file = Path(arg[1:])
-        elif "AUTODREAM CORPUS" in arg or "USER PROFILE" in arg:
-            print("mock_vault: private prompt must never be passed directly in argv", file=sys.stderr)
-            return 3
+            p = Path(arg[1:])
+            if p.is_file():
+                return p.read_text(encoding="utf-8")
+        if Path(arg).is_file() and arg.endswith(".md"):
+            return Path(arg).read_text(encoding="utf-8")
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
 
-    if prompt_file is None or not prompt_file.is_file():
-        print("mock_vault: missing @prompt_file argument", file=sys.stderr)
-        return 4
 
-    mode = os.environ.get("MOCK_VAULT_MODE", "good")
-    counter_path = os.environ.get("MOCK_VAULT_COUNTER")
+def main(argv: list[str]) -> int:
+    log_path = os.environ.get("MOCK_AGENT_ARGV_LOG")
+    if log_path:
+        with Path(log_path).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(argv) + "\n")
+
+    mode = os.environ.get("MOCK_AGENT_MODE", "good")
+    counter_path = os.environ.get("MOCK_AGENT_COUNTER")
     call_num = 1
     if counter_path:
         cp = Path(counter_path)
@@ -39,7 +45,7 @@ def main(argv: list[str]) -> int:
         cp.write_text(str(call_num), encoding="utf-8")
 
     if mode == "fail":
-        print("omp-vault: local model server is unreachable", file=sys.stderr)
+        print("mock_agent: backend unavailable", file=sys.stderr)
         return 1
 
     if mode == "bad_once" and call_num == 1:
@@ -50,7 +56,7 @@ def main(argv: list[str]) -> int:
         print("not json at all")
         return 0
 
-    prompt_text = prompt_file.read_text(encoding="utf-8")
+    prompt_text = _read_prompt(argv)
 
     if "--- AUTODREAM CORPUS ---" in prompt_text:
         payload = {
@@ -89,7 +95,7 @@ def main(argv: list[str]) -> int:
             "search_queries": [
                 {"query": "mlx kv cache prefix", "language": "python", "reason_id": "prob-1"},
                 {"query": "react virtual grid drag", "language": "typescript", "reason_id": "prob-2"},
-                # Deliberately include a leaked private path to verify the privacy firewall strips it!
+                # Deliberately include a leaked private path to verify the privacy firewall strips it.
                 {"query": "/Users/dev/secret-client-app", "language": "python", "reason_id": "prob-1"},
             ],
         }

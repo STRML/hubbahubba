@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from hubbahubba.autodream import collect_corpus, render_corpus_for_vault
+from hubbahubba.autodream import collect_corpus, render_corpus
 
 
 def build_synthetic_autodream(root: Path, today: date) -> tuple[Path, Path]:
@@ -242,7 +242,7 @@ class TestAutodreamCollector(unittest.TestCase):
         self.assertIn("acme-billing-v2", corpus.local_repo_names)
         self.assertIn("mlx-serve", corpus.local_repo_names)
 
-        rendered = render_corpus_for_vault(corpus, max_bytes=48000)
+        rendered = render_corpus(corpus, max_bytes=48000)
         self.assertIn("DROPPED", rendered)
         self.assertIn("Prefix-cache hit rate after a model swap", rendered)
         self.assertNotIn("Should never appear in real corpus", rendered)
@@ -252,7 +252,7 @@ class TestAutodreamCollector(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ad_dir, dr_dir = build_synthetic_autodream(Path(tmp), today)
             corpus = collect_corpus(ad_dir, dr_dir, lookback_days=14, as_of=today)
-            rendered = render_corpus_for_vault(corpus, max_bytes=400)
+            rendered = render_corpus(corpus, max_bytes=400)
             self.assertLessEqual(len(rendered.encode("utf-8")), 420)
             self.assertIn("truncated to byte budget", rendered)
 

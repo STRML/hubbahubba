@@ -32,9 +32,10 @@ def render_digest_markdown(digest: dict[str, object]) -> str:
     sessions = corpus_meta.get("sessions_scanned", 0)
     days = corpus_meta.get("days_found", 0)
     candidates_n = digest.get("candidates_evaluated", 0)
+    engine_label = str(digest.get("engine") or "agent")
     lines.append(
         f"> Window: `{start}` to `{end}` ({days} days, {sessions} sessions) · "
-        f"Engine: `omp-vault` (air-gapped) · Candidates evaluated: {candidates_n}"
+        f"Engine: `{engine_label}` · Candidates evaluated: {candidates_n}"
     )
     lines.append("")
 

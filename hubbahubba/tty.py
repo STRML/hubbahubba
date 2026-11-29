@@ -275,9 +275,11 @@ def render_digest_rich(
 
     out: list[str] = [""]
 
+    engine_label = str(digest.get("engine") or "agent")
+
     # Header card
     left1 = f"{s.dim('Window')}  {s.bold(start)} {s.dim('→')} {s.bold(end)} {s.dim(f'({days}d · {sessions} sessions)')}"
-    right1 = f"{s.dim('Engine')}  {s.bold_green('omp-vault')}"
+    right1 = f"{s.dim('Engine')}  {s.bold_green(engine_label)}"
     left2 = f"{s.dim('Repos')}   {s.bold(str(len(recs)))} picked {s.dim(f'from {candidates_n} candidates')}"
     priv_val = (
         s.green("✓ 0 blocked")
@@ -312,7 +314,7 @@ def render_digest_rich(
     interests = [i for i in (profile.get("interests") or []) if isinstance(i, dict)]
 
     if summary or problems or interests:
-        out.append(_section_header("Focus & Friction", "extracted locally by omp-vault", w, s))
+        out.append(_section_header("Focus & Friction", f"extracted via {engine_label}", w, s))
         out.append("")
         if summary:
             for line in _wrap_paragraphs(summary, w, f"  {s.dim('│')} ", s):
@@ -509,8 +511,9 @@ def render_dry_run_rich(
     summary = str(profile.get("summary") or "").strip()
     problems = [p for p in (profile.get("problems") or []) if isinstance(p, dict)]
     interests = [i for i in (profile.get("interests") or []) if isinstance(i, dict)]
+    engine_label = str(result.get("engine") or "agent")
     if summary or problems or interests:
-        out.append(_section_header("Extracted Profile", "from omp-vault", w, s))
+        out.append(_section_header("Extracted Profile", f"via {engine_label}", w, s))
         out.append("")
         if summary:
             for line in _wrap_paragraphs(summary, w, f"  {s.dim('│')} ", s):
@@ -570,7 +573,8 @@ def render_status_rich(info: dict[str, object], *, width: int | None = None, col
         f"{s.dim('autodream dir ')}  {info.get('autodream_dir')}  {ok_badge(bool(info.get('autodream_dir_exists')))}",
         f"{s.dim('dreams dir    ')}  {info.get('dreams_dir')}  {ok_badge(bool(info.get('dreams_dir_exists')))}",
         f"{s.dim('data dir      ')}  {info.get('data_dir')}",
-        f"{s.dim('omp-vault     ')}  {info.get('vault_bin')}  {ok_badge(bool(info.get('vault_ok')), str(info.get('vault_error') or ''))}",
+        f"{s.dim('agent engine  ')}  {info.get('engine_label')} ({info.get('engine_executable')})  "
+        f"{ok_badge(bool(info.get('engine_ok')), str(info.get('engine_error') or ''))}",
         "---",
         f"{s.dim('latest digest ')}  {s.cyan(str(info.get('latest_digest') or 'none'))}",
         f"{s.dim('state         ')}  "

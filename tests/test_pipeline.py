@@ -17,13 +17,13 @@ from tests.test_autodream import build_synthetic_autodream
 from tests.test_github import FakeGitHubClient
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MOCK_VAULT = Path(__file__).resolve().parent / "mock_vault.py"
+MOCK_AGENT = Path(__file__).resolve().parent / "mock_agent.py"
 BIN_PATH = REPO_ROOT / "bin" / "hubbahubba"
 
 
 class TestPipelineEndToEnd(unittest.TestCase):
     def setUp(self) -> None:
-        MOCK_VAULT.chmod(MOCK_VAULT.stat().st_mode | stat.S_IXUSR)
+        MOCK_AGENT.chmod(MOCK_AGENT.stat().st_mode | stat.S_IXUSR)
 
     def test_full_pipeline_strips_hallucinations_and_caches(self) -> None:
         today = date(2026, 11, 28)
@@ -38,28 +38,28 @@ class TestPipelineEndToEnd(unittest.TestCase):
                     "AUTODREAM_DIR": str(ad_dir),
                     "DREAMS_DIR": str(dr_dir),
                     "HUBBAHUBBA_DIR": str(data_dir),
-                    "HUBBAHUBBA_VAULT_BIN": str(MOCK_VAULT),
-                    "HUBBAHUBBA_ALLOW_CUSTOM_VAULT": "1",
+                    "HUBBAHUBBA_ENGINE": "claude",
+                    "HUBBAHUBBA_AGENT_BIN": str(MOCK_AGENT),
                 }
             )
             fake_gh = FakeGitHubClient(cfg)
 
-            old_mode = os.environ.get("MOCK_VAULT_MODE")
-            os.environ["MOCK_VAULT_MODE"] = "with_hallucination"
+            old_mode = os.environ.get("MOCK_AGENT_MODE")
+            os.environ["MOCK_AGENT_MODE"] = "with_hallucination"
             try:
                 digest = run_pipeline(cfg, as_of=today, client=fake_gh)
             finally:
                 if old_mode is None:
-                    os.environ.pop("MOCK_VAULT_MODE", None)
+                    os.environ.pop("MOCK_AGENT_MODE", None)
                 else:
-                    os.environ["MOCK_VAULT_MODE"] = old_mode
+                    os.environ["MOCK_AGENT_MODE"] = old_mode
 
             rec_names = [r["full_name"] for r in digest["recommendations"]]
             self.assertEqual(rec_names, ["coolorg/mlx-prefix-router", "ui-labs/zoom-safe-dnd"])
             self.assertNotIn("fake-owner/hallucinated-repo", rec_names)
             self.assertTrue(any("Dropped 1 recommendation" in w for w in digest["warnings"]))
 
-            # Privacy firewall must have blocked the leaked path query from mock_vault.
+            # Privacy firewall must have blocked the leaked path query from mock_agent.
             sent_queries = [q["query"] for q in digest["queries_sent"]]
             self.assertEqual(sent_queries, ["mlx kv cache prefix", "react virtual grid drag"])
             self.assertEqual(len(digest["queries_rejected"]), 1)
@@ -88,9 +88,9 @@ class TestPipelineEndToEnd(unittest.TestCase):
                     "AUTODREAM_DIR": str(ad_dir),
                     "DREAMS_DIR": str(dr_dir),
                     "HUBBAHUBBA_DIR": str(data_dir),
-                    "HUBBAHUBBA_VAULT_BIN": str(MOCK_VAULT),
-                    "HUBBAHUBBA_ALLOW_CUSTOM_VAULT": "1",
-                    "MOCK_VAULT_MODE": "think_and_fence",
+                    "HUBBAHUBBA_ENGINE": "omp",
+                    "HUBBAHUBBA_AGENT_BIN": str(MOCK_AGENT),
+                    "MOCK_AGENT_MODE": "think_and_fence",
                 }
             )
 
@@ -117,7 +117,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(st.returncode, 0, msg=st.stderr)
-            self.assertTrue(json.loads(st.stdout)["vault_ok"])
+            self.assertTrue(json.loads(st.stdout)["engine_ok"])
 
             save = subprocess.run(
                 [str(BIN_PATH), "save", "coolorg/mlx-prefix-router", "--note", "try Monday"],
