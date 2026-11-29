@@ -1,0 +1,28 @@
+# hubbahubba configuration (plain KEY=value; env vars always win)
+# Installed at ~/.claude/hubbahubba/config
+
+# Where cc-autodream writes findings/ and dreams/
+AUTODREAM_DIR=~/.claude/autodream
+DREAMS_DIR=~/.claude/dreams
+
+# Must be omp-vault (hubbahubba refuses cloud CLI fallbacks)
+# HUBBAHUBBA_VAULT_BIN=~/bin/omp-vault
+HUBBAHUBBA_VAULT_TIMEOUT=300
+
+# Lookback & ranking knobs
+HUBBAHUBBA_DAYS=14
+HUBBAHUBBA_TOP=8
+HUBBAHUBBA_SINCE=weekly
+HUBBAHUBBA_COOLDOWN_DAYS=30
+HUBBAHUBBA_MAX_QUERIES=8
+HUBBAHUBBA_MAX_CANDIDATES=40
+HUBBAHUBBA_FETCH_READMES=1
+
+# Optional: exclude your own GitHub handle(s) or specific repos
+# HUBBAHUBBA_IGNORE_OWNERS=STRML
+# HUBBAHUBBA_IGNORE_REPOS=owner/repo1,owner/repo2
+# Optional: extra private/client terms to always block from outbound GitHub queries
+# HUBBAHUBBA_BLOCK_TERMS=acme,secretcodename
+
+# Optional: editor/viewer command used with `hubbahubba run --open`
+# HUBBAHUBBA_OPEN=open

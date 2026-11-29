@@ -1,0 +1,407 @@
+"""Command-line interface for hubbahubba."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import date, timedelta
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from . import __version__
+from .config import Config, load_config
+from .pipeline import PipelineError, run_pipeline, stage_extract, stage_fetch, stage_rank
+from .render import render_digest_markdown, render_report_script_summary
+from .state import StateStore, write_json_atomic
+from .tty import (
+    StageProgress,
+    Style,
+    render_digest_rich,
+    render_dry_run_rich,
+    render_saved_rich,
+    render_status_rich,
+    should_use_rich,
+)
+from .vault import VaultError, resolve_vault_bin
+
+
+def _parse_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid --date {raw!r}: expected YYYY-MM-DD") from exc
+
+
+def _latest_digest_path(digests_dir: Path, ext: str = ".json") -> Path | None:
+    if not digests_dir.is_dir():
+        return None
+    matches = sorted(digests_dir.glob(f"????-??-??{ext}"), reverse=True)
+    return matches[0] if matches else None
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    overrides: dict[str, object] = {
+        "lookback_days": args.days,
+        "top_n": args.top,
+        "trending_since": args.since,
+        "fetch_readmes": False if args.no_readme else None,
+    }
+    config = load_config(overrides=overrides)
+    as_of = _parse_date(args.date)
+    use_rich = should_use_rich(sys.stdout, plain=args.plain, force_color=args.color)
+    progress = StageProgress(sys.stderr, enabled=False if args.json else None)
+
+    result = run_pipeline(
+        config,
+        as_of=as_of,
+        dry_run=args.dry_run,
+        force=args.force,
+        on_progress=None if args.json else progress.note,
+        stage_ctx=None if args.json else progress.stage,
+    )
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        elif use_rich:
+            print(render_dry_run_rich(result, color=True), end="")
+        else:
+            print(f"# HubbaHubba dry-run ({result['date']}) — no network calls made\n")
+            print("## Sanitized outbound GitHub queries")
+            for q in result.get("queries_sent") or []:
+                lang = f" (language:{q['language']})" if q.get("language") else ""
+                print(f"- {q['query']}{lang}")
+            rejected = result.get("queries_rejected") or []
+            if rejected:
+                print(f"\n## Rejected by privacy firewall ({len(rejected)})")
+                for rej in rejected:
+                    print(f"- {rej['raw']!r} -> {rej['reason']}")
+        return 0
+
+    if args.print_queries and not args.json:
+        for q in result.get("queries_sent") or []:
+            progress.note(f"Query: {q['query']}")
+
+    if args.json:
+        payload = {k: v for k, v in result.items() if k != "markdown"}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif use_rich:
+        print(render_digest_rich(result, color=True), end="")
+    else:
+        print(result.get("markdown") or "", end="")
+
+    if args.open and config.open_cmd:
+        md_path = config.digests_dir / f"{result['date']}.md"
+        subprocess.run(["/bin/sh", "-c", f'{config.open_cmd} "$1"', "_", str(md_path)], check=False)
+
+    return 0
+
+
+def _cmd_extract(args: argparse.Namespace) -> int:
+    config = load_config(overrides={"lookback_days": args.days})
+    bundle = stage_extract(config, as_of=_parse_date(args.date), save_artifact=args.out is None)
+    if args.out:
+        write_json_atomic(Path(args.out), bundle)
+    print(json.dumps(bundle, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_fetch(args: argparse.Namespace) -> int:
+    config = load_config(
+        overrides={
+            "trending_since": args.since,
+            "fetch_readmes": False if args.no_readme else None,
+        }
+    )
+    profile_path = Path(args.profile)
+    if not profile_path.is_file():
+        raise SystemExit(f"Profile file not found: {profile_path}")
+    profile_bundle = json.loads(profile_path.read_text(encoding="utf-8"))
+    bundle = stage_fetch(
+        config,
+        profile_bundle,
+        as_of=_parse_date(args.date),
+        save_artifact=args.out is None,
+    )
+    if args.out:
+        write_json_atomic(Path(args.out), bundle)
+    print(json.dumps(bundle, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_rank(args: argparse.Namespace) -> int:
+    config = load_config(overrides={"top_n": args.top})
+    profile_bundle = json.loads(Path(args.profile).read_text(encoding="utf-8"))
+    candidates_bundle = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
+    digest = stage_rank(
+        config,
+        profile_bundle,
+        candidates_bundle,
+        as_of=_parse_date(args.date),
+        record_seen=not args.no_record_seen,
+        save_artifact=True,
+    )
+    use_rich = should_use_rich(sys.stdout, plain=args.plain, force_color=args.color)
+    if args.json:
+        payload = {k: v for k, v in digest.items() if k != "markdown"}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif use_rich:
+        print(render_digest_rich(digest, color=True), end="")
+    else:
+        print(digest.get("markdown") or "", end="")
+    return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    config = load_config()
+    use_rich = should_use_rich(sys.stdout, plain=args.plain, force_color=args.color)
+
+    if args.json:
+        target = (
+            config.digests_dir / f"{args.date}.json"
+            if args.date
+            else _latest_digest_path(config.digests_dir, ext=".json")
+        )
+        if not target or not target.is_file():
+            raise SystemExit(f"No digest found in {config.digests_dir}")
+        print(target.read_text(encoding="utf-8"), end="")
+        return 0
+
+    if use_rich:
+        json_target = (
+            config.digests_dir / f"{args.date}.json"
+            if args.date
+            else _latest_digest_path(config.digests_dir, ext=".json")
+        )
+        if json_target and json_target.is_file():
+            digest = json.loads(json_target.read_text(encoding="utf-8"))
+            print(render_digest_rich(digest, color=True), end="")
+            return 0
+
+    md_target = (
+        config.digests_dir / f"{args.date}.md"
+        if args.date
+        else _latest_digest_path(config.digests_dir, ext=".md")
+    )
+    if md_target and md_target.is_file():
+        print(md_target.read_text(encoding="utf-8"), end="")
+        return 0
+    json_fallback = (
+        config.digests_dir / f"{args.date}.json"
+        if args.date
+        else _latest_digest_path(config.digests_dir, ext=".json")
+    )
+    if json_fallback and json_fallback.is_file():
+        digest = json.loads(json_fallback.read_text(encoding="utf-8"))
+        print(render_digest_markdown(digest), end="")
+        return 0
+    raise SystemExit(f"No digest found in {config.digests_dir}")
+
+
+def _cmd_dismiss(args: argparse.Namespace) -> int:
+    config = load_config()
+    StateStore(config.state_dir).dismiss(args.repo, reason=args.reason or "")
+    s = Style(enabled=should_use_rich(sys.stdout))
+    print(f"{s.yellow('✗')} Dismissed {s.bold(args.repo)}")
+    return 0
+
+
+def _cmd_save(args: argparse.Namespace) -> int:
+    config = load_config()
+    StateStore(config.state_dir).save_repo(args.repo, note=args.note or "")
+    s = Style(enabled=should_use_rich(sys.stdout))
+    print(f"{s.bold_yellow('★')} Saved {s.bold_cyan(args.repo)}")
+    return 0
+
+
+def _cmd_saved(args: argparse.Namespace) -> int:
+    config = load_config()
+    rows = StateStore(config.state_dir).load_saved()
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if should_use_rich(sys.stdout, plain=args.plain, force_color=args.color):
+        print(render_saved_rich(rows, color=True), end="")
+        return 0
+    if not rows:
+        print("No saved repositories yet.")
+        return 0
+    for row in rows:
+        note = f" — {row['note']}" if row.get("note") else ""
+        print(f"- {row['full_name']} (saved {row.get('date', '?')}){note}")
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    config = load_config()
+    try:
+        resolved_vault = str(resolve_vault_bin(config))
+        vault_ok = True
+        vault_err = ""
+    except VaultError as exc:
+        resolved_vault = str(config.vault_bin)
+        vault_ok = False
+        vault_err = str(exc)
+
+    latest = _latest_digest_path(config.digests_dir, ext=".md")
+    counts = StateStore(config.state_dir).counts()
+    info = {
+        "version": __version__,
+        "autodream_dir": str(config.autodream_dir),
+        "autodream_dir_exists": config.autodream_dir.is_dir(),
+        "dreams_dir": str(config.dreams_dir),
+        "dreams_dir_exists": config.dreams_dir.is_dir(),
+        "data_dir": str(config.data_dir),
+        "vault_bin": resolved_vault,
+        "vault_ok": vault_ok,
+        "vault_error": vault_err,
+        "latest_digest": str(latest) if latest else None,
+        "state": counts,
+    }
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+    if should_use_rich(sys.stdout, plain=args.plain, force_color=args.color):
+        print(render_status_rich(info, color=True), end="")
+        return 0 if vault_ok else 1
+
+    print(f"hubbahubba {__version__}")
+    print(f"  autodream dir : {config.autodream_dir} ({'ok' if info['autodream_dir_exists'] else 'missing'})")
+    print(f"  dreams dir    : {config.dreams_dir} ({'ok' if info['dreams_dir_exists'] else 'missing'})")
+    print(f"  data dir      : {config.data_dir}")
+    print(f"  omp-vault     : {resolved_vault} ({'ok' if vault_ok else 'ERROR: ' + vault_err})")
+    print(f"  latest digest : {info['latest_digest'] or 'none'}")
+    print(
+        f"  state         : {counts['seen_unique']} seen, "
+        f"{counts['dismissed']} dismissed, {counts['saved']} saved"
+    )
+    return 0 if vault_ok else 1
+
+
+def _cmd_report_script(args: argparse.Namespace) -> int:
+    """Fast, offline stdout output for cc-autodream's report-scripts.conf."""
+    config = load_config()
+    latest = _latest_digest_path(config.digests_dir, ext=".json")
+    if not latest or not latest.is_file():
+        print("No hubbahubba digest available yet.")
+        return 0
+    try:
+        digest = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"Could not read hubbahubba digest: {latest}")
+        return 0
+
+    digest_date = str(digest.get("date") or latest.stem)
+    if args.max_age_days is not None:
+        try:
+            parsed = date.fromisoformat(digest_date)
+            cutoff = date.today() - timedelta(days=args.max_age_days)
+            if parsed < cutoff:
+                print(
+                    f"Latest hubbahubba digest is from {digest_date} "
+                    f"(older than {args.max_age_days}d); run `hubbahubba run` to refresh."
+                )
+                return 0
+        except ValueError:
+            pass
+
+    print(render_report_script_summary(digest, max_items=args.top), end="")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hubbahubba",
+        description="Suggest trending GitHub repositories from nightly autodream logs using omp-vault.",
+    )
+    parser.add_argument("--version", action="version", version=f"hubbahubba {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Run the full pipeline (extract -> fetch -> rank -> digest)")
+    p_run.add_argument("--days", type=int, help="Trailing autodream days to analyze")
+    p_run.add_argument("--top", type=int, help="Max repositories to recommend")
+    p_run.add_argument("--since", choices=("daily", "weekly", "monthly"), help="GitHub Trending window")
+    p_run.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    p_run.add_argument("--dry-run", action="store_true", help="Extract & sanitize queries only; no GitHub network calls")
+    p_run.add_argument("--print-queries", action="store_true", help="Print sanitized outbound queries to stderr")
+    p_run.add_argument("--force", action="store_true", help="Rebuild even if today's digest exists")
+    p_run.add_argument("--no-readme", action="store_true", help="Skip README excerpt fetches")
+    p_run.add_argument("--json", action="store_true", help="Print JSON output instead of formatted digest")
+    p_run.add_argument("--plain", "--markdown", dest="plain", action="store_true", help="Emit plain Markdown without ANSI colors")
+    p_run.add_argument("--color", action="store_true", help="Force rich ANSI terminal output even when piped")
+    p_run.add_argument("--open", action="store_true", help="Open generated digest via HUBBAHUBBA_OPEN")
+    p_run.set_defaults(func=_cmd_run)
+
+    p_ext = sub.add_parser("extract", help="Stage 1+2: extract profile & sanitized queries via omp-vault")
+    p_ext.add_argument("--days", type=int, help="Trailing autodream days to analyze")
+    p_ext.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    p_ext.add_argument("--out", help="Write profile JSON to path")
+    p_ext.set_defaults(func=_cmd_extract)
+
+    p_fetch = sub.add_parser("fetch", help="Stage 3: fetch trending & rising GitHub candidates")
+    p_fetch.add_argument("--profile", required=True, help="Path to profile JSON from extract")
+    p_fetch.add_argument("--since", choices=("daily", "weekly", "monthly"), help="GitHub Trending window")
+    p_fetch.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    p_fetch.add_argument("--no-readme", action="store_true", help="Skip README excerpt fetches")
+    p_fetch.add_argument("--out", help="Write candidates JSON to path")
+    p_fetch.set_defaults(func=_cmd_fetch)
+
+    p_rank = sub.add_parser("rank", help="Stage 4+5: rank candidates via omp-vault and render digest")
+    p_rank.add_argument("--profile", required=True, help="Path to profile JSON from extract")
+    p_rank.add_argument("--candidates", required=True, help="Path to candidates JSON from fetch")
+    p_rank.add_argument("--top", type=int, help="Max repositories to recommend")
+    p_rank.add_argument("--date", help="Override run date (YYYY-MM-DD)")
+    p_rank.add_argument("--no-record-seen", action="store_true", help="Do not update seen cooldown ledger")
+    p_rank.add_argument("--json", action="store_true", help="Print JSON output instead of formatted digest")
+    p_rank.add_argument("--plain", "--markdown", dest="plain", action="store_true", help="Emit plain Markdown without ANSI colors")
+    p_rank.add_argument("--color", action="store_true", help="Force rich ANSI terminal output even when piped")
+    p_rank.set_defaults(func=_cmd_rank)
+
+    p_show = sub.add_parser("show", help="Show the latest or a specific date's digest")
+    p_show.add_argument("date", nargs="?", help="Optional YYYY-MM-DD")
+    p_show.add_argument("--json", action="store_true", help="Show raw JSON instead of formatted digest")
+    p_show.add_argument("--plain", "--markdown", dest="plain", action="store_true", help="Show plain Markdown without ANSI colors")
+    p_show.add_argument("--color", action="store_true", help="Force rich ANSI terminal output even when piped")
+    p_show.set_defaults(func=_cmd_show)
+
+    p_dis = sub.add_parser("dismiss", help="Permanently hide a repository from future suggestions")
+    p_dis.add_argument("repo", help="owner/repo")
+    p_dis.add_argument("--reason", default="", help="Optional note")
+    p_dis.set_defaults(func=_cmd_dismiss)
+
+    p_save = sub.add_parser("save", help="Bookmark a suggested repository")
+    p_save.add_argument("repo", help="owner/repo")
+    p_save.add_argument("--note", default="", help="Optional note")
+    p_save.set_defaults(func=_cmd_save)
+
+    p_saved = sub.add_parser("saved", help="List bookmarked repositories")
+    p_saved.add_argument("--json", action="store_true")
+    p_saved.add_argument("--plain", action="store_true", help="Plain text output without ANSI colors")
+    p_saved.add_argument("--color", action="store_true", help="Force rich ANSI output")
+    p_saved.set_defaults(func=_cmd_saved)
+
+    p_status = sub.add_parser("status", help="Show environment, omp-vault, and state status")
+    p_status.add_argument("--json", action="store_true")
+    p_status.add_argument("--plain", action="store_true", help="Plain text output without ANSI colors")
+    p_status.add_argument("--color", action="store_true", help="Force rich ANSI output")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_rs = sub.add_parser("report-script", help="Emit compact digest summary for cc-autodream report-scripts.conf")
+    p_rs.add_argument("--max-age-days", type=int, default=3, help="Warn if latest digest is older than N days")
+    p_rs.add_argument("--top", type=int, default=5, help="Max repos to include")
+    p_rs.set_defaults(func=_cmd_report_script)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (VaultError, PipelineError, ValueError) as exc:
+        print(f"hubbahubba: error: {exc}", file=sys.stderr)
+        return 1

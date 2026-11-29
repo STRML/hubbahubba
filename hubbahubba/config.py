@@ -1,0 +1,197 @@
+"""Configuration loading for hubbahubba.
+
+Supports plain KEY=value config files (same convention as cc-autodream) with
+environment variables always taking precedence.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import shutil
+
+
+def _parse_config_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return values
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        val = val.strip()
+        if not key or not all(ch.isalnum() or ch == "_" for ch in key):
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        values[key] = os.path.expandvars(os.path.expanduser(val))
+    return values
+
+
+def _parse_int(raw: str | None, default: int, minimum: int = 1) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return parsed if parsed >= minimum else default
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or raw == "":
+        return default
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_csv(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    items = [item.strip().lower() for item in raw.split(",") if item.strip()]
+    return tuple(dict.fromkeys(items))
+
+
+def _default_vault_bin() -> Path:
+    found = shutil.which("omp-vault")
+    if found:
+        return Path(found)
+    home_bin = Path.home() / "bin" / "omp-vault"
+    return home_bin
+
+
+@dataclass(frozen=True)
+class Config:
+    autodream_dir: Path
+    dreams_dir: Path
+    data_dir: Path
+    config_path: Path
+    vault_bin: Path
+    allow_custom_vault: bool = False
+    vault_timeout: int = 300
+    lookback_days: int = 14
+    max_corpus_bytes: int = 48000
+    top_n: int = 8
+    trending_since: str = "weekly"
+    cooldown_days: int = 30
+    max_search_queries: int = 8
+    max_candidates: int = 40
+    fetch_readmes: bool = True
+    ignore_owners: tuple[str, ...] = field(default_factory=tuple)
+    ignore_repos: tuple[str, ...] = field(default_factory=tuple)
+    block_terms: tuple[str, ...] = field(default_factory=tuple)
+    github_token: str | None = None
+    open_cmd: str | None = None
+
+    @property
+    def digests_dir(self) -> Path:
+        return self.data_dir / "digests"
+
+    @property
+    def profiles_dir(self) -> Path:
+        return self.data_dir / "profiles"
+
+    @property
+    def candidates_dir(self) -> Path:
+        return self.data_dir / "candidates"
+
+    @property
+    def state_dir(self) -> Path:
+        return self.data_dir / "state"
+
+
+def load_config(
+    env: dict[str, str] | None = None,
+    *,
+    overrides: dict[str, object] | None = None,
+) -> Config:
+    environ = dict(os.environ) if env is None else dict(env)
+    home = Path(environ.get("HOME", str(Path.home()))).expanduser()
+
+    default_data_dir = home / ".claude" / "hubbahubba"
+    data_dir = Path(environ.get("HUBBAHUBBA_DIR", str(default_data_dir))).expanduser()
+    config_path = Path(
+        environ.get("HUBBAHUBBA_CONFIG", str(data_dir / "config"))
+    ).expanduser()
+    file_vals = _parse_config_file(config_path)
+
+    def get(key: str, default: str | None = None) -> str | None:
+        if key in environ and environ[key] != "":
+            return environ[key]
+        if key in file_vals and file_vals[key] != "":
+            return file_vals[key]
+        return default
+
+    autodream_dir = Path(
+        get("AUTODREAM_DIR", str(home / ".claude" / "autodream")) or ""
+    ).expanduser()
+    dreams_dir = Path(
+        get("DREAMS_DIR", str(home / ".claude" / "dreams")) or ""
+    ).expanduser()
+
+    vault_raw = get("HUBBAHUBBA_VAULT_BIN") or get("VAULT_BIN")
+    if vault_raw:
+        vault_bin = Path(vault_raw).expanduser()
+    else:
+        vault_bin = _default_vault_bin()
+
+    since = (get("HUBBAHUBBA_SINCE", "weekly") or "weekly").strip().lower()
+    if since not in ("daily", "weekly", "monthly"):
+        since = "weekly"
+
+    github_token = (
+        get("HUBBAHUBBA_GITHUB_TOKEN")
+        or get("GITHUB_TOKEN")
+        or get("GH_TOKEN")
+    )
+
+    cfg = Config(
+        autodream_dir=autodream_dir,
+        dreams_dir=dreams_dir,
+        data_dir=data_dir,
+        config_path=config_path,
+        vault_bin=vault_bin,
+        allow_custom_vault=_parse_bool(get("HUBBAHUBBA_ALLOW_CUSTOM_VAULT"), False),
+        vault_timeout=_parse_int(get("HUBBAHUBBA_VAULT_TIMEOUT"), 300, minimum=10),
+        lookback_days=_parse_int(get("HUBBAHUBBA_DAYS"), 14, minimum=1),
+        max_corpus_bytes=_parse_int(
+            get("HUBBAHUBBA_MAX_CORPUS_BYTES"), 48000, minimum=4096
+        ),
+        top_n=_parse_int(get("HUBBAHUBBA_TOP"), 8, minimum=1),
+        trending_since=since,
+        cooldown_days=_parse_int(get("HUBBAHUBBA_COOLDOWN_DAYS"), 30, minimum=0),
+        max_search_queries=_parse_int(get("HUBBAHUBBA_MAX_QUERIES"), 8, minimum=1),
+        max_candidates=_parse_int(get("HUBBAHUBBA_MAX_CANDIDATES"), 40, minimum=5),
+        fetch_readmes=_parse_bool(get("HUBBAHUBBA_FETCH_READMES"), True),
+        ignore_owners=_parse_csv(get("HUBBAHUBBA_IGNORE_OWNERS")),
+        ignore_repos=_parse_csv(get("HUBBAHUBBA_IGNORE_REPOS")),
+        block_terms=_parse_csv(get("HUBBAHUBBA_BLOCK_TERMS")),
+        github_token=github_token,
+        open_cmd=get("HUBBAHUBBA_OPEN"),
+    )
+
+    if overrides:
+        data = cfg.__dict__.copy()
+        for key, value in overrides.items():
+            if value is not None and key in data:
+                data[key] = value
+        cfg = Config(**data)
+
+    return cfg
