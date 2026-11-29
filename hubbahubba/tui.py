@@ -1247,6 +1247,7 @@ def run_tui(
         sys.stdout.flush()
 
         last_draw = 0.0
+        last_size = (0, 0)
         while True:
             now = time.monotonic()
             in_transition = state.anim_progress(now) < 1.0
@@ -1256,9 +1257,13 @@ def run_tui(
                 if anim_enabled:
                     state.shimmer_phase = (now * 0.22) % 1.0
                 cols, rows = shutil.get_terminal_size(fallback=(100, 30))
+                size_changed = (cols, rows) != last_size
+                last_size = (cols, rows)
                 frame = render_frame(state, cols, rows, now=now)
-                # Synchronized update to eliminate flicker
-                sys.stdout.write("\x1b[?2026h\x1b[H\x1b[2J" + frame + "\x1b[?2026l")
+                # Overwrite in place (only clear screen on startup/resize) to prevent flicker
+                # even in terminals that ignore DEC ?2026 synchronized output.
+                clear_seq = "\x1b[2J" if size_changed else ""
+                sys.stdout.write(f"\x1b[?2026h\x1b[H{clear_seq}{frame}\x1b[?2026l")
                 sys.stdout.flush()
                 resized[0] = False
                 last_draw = now

@@ -10,9 +10,9 @@
 
 Outbound GitHub queries pass through a local privacy firewall first, and you can inspect every query with `--dry-run` before anything hits the network.
 
-![hubbahubba browse interactive TUI on mocked data: TrueColor gradient repo card, peeking carousel neighbors, fit meter, matched problems, and keybinding bar](docs/screenshots/tui.png)
+![hubbahubba browse interactive TUI animation on mocked data: TrueColor gradient repo cards sliding smoothly, fit meter sweep, saving a repo, split list view, and profile drawer](docs/screenshots/tui.gif)
 
-*Interactive card browser (`hubbahubba browse`, or bare `hubbahubba`) on synthetic data (rendered by [`docs/screenshots/render.py`](docs/screenshots/render.py)). Slide between cards with `←`/`→`, press `Enter` to open in your browser, `s` to save, `x` to dismiss (`u` to undo), `v` to toggle split list view, and `p` for your extracted profile.*
+*Interactive card browser (`hubbahubba browse`, or bare `hubbahubba`) on synthetic data (recorded by [`docs/screenshots/record_gif.py`](docs/screenshots/record_gif.py)). Slide between cards with `←`/`→`, press `Enter` to open in your browser, `s` to save, `x` to dismiss (`u` to undo), `v` to toggle split list view, and `p` for your extracted profile.*
 
 ![hubbahubba run output on mocked data: header card, extracted problems and interests, two ranked trending repo cards, and outbound query audit](docs/screenshots/digest.png)
 
@@ -175,10 +175,11 @@ All tests run offline against synthetic autodream fixtures and `tests/mock_agent
 python3 -m unittest discover -s tests -v
 ```
 
-To regenerate the README screenshots from mocked data (macOS with Chrome):
+To regenerate the README screenshots and animated TUI GIF from mocked data (macOS with Chrome and `vhs`):
 
 ```bash
 python3 docs/screenshots/render.py
+python3 docs/screenshots/record_gif.py
 ```
 
 ## License
