@@ -763,7 +763,12 @@ def _render_focus_banner(state: TUIState, card_width: int, total_width: int) -> 
 
     content_rows = [header]
     if overview:
-        for line in textwrap.wrap(re.sub(r"\s+", " ", overview), width=inner)[:2]:
+        wrapped = textwrap.wrap(re.sub(r"\s+", " ", overview), width=inner)
+        max_lines = 4
+        if len(wrapped) > max_lines:
+            last = truncate_plain(wrapped[max_lines - 1], max(12, inner - 1)).rstrip(".,;:") + "…"
+            wrapped = wrapped[: max_lines - 1] + [last]
+        for line in wrapped:
             content_rows.append(paint(line, fg=(203, 213, 225)))
 
     border_col: RGB = (51, 65, 85)
