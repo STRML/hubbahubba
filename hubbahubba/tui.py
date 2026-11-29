@@ -740,7 +740,7 @@ def _render_footer(state: TUIState, width: int, now: float) -> list[str]:
     return [rule, pad_to(bar, width)]
 
 
-def _render_focus_banner(state: TUIState, card_width: int, total_width: int) -> list[str]:
+def _render_focus_banner(state: TUIState, card_width: int, total_width: int, *, max_lines: int = 6) -> list[str]:
     """Compact digest context strip shown above the hero card on tall screens."""
     digest = state.current_digest
     corpus = digest.get("corpus") if isinstance(digest.get("corpus"), dict) else {}
@@ -764,10 +764,10 @@ def _render_focus_banner(state: TUIState, card_width: int, total_width: int) -> 
     content_rows = [header]
     if overview:
         wrapped = textwrap.wrap(re.sub(r"\s+", " ", overview), width=inner)
-        max_lines = 4
         if len(wrapped) > max_lines:
-            last = truncate_plain(wrapped[max_lines - 1], max(12, inner - 1)).rstrip(".,;:") + "…"
-            wrapped = wrapped[: max_lines - 1] + [last]
+            suffix = "… (p for full)"
+            last = truncate_plain(wrapped[max_lines - 1], max(12, inner - len(suffix))).rstrip(".,;: ")
+            wrapped = wrapped[: max_lines - 1] + [last + suffix]
         for line in wrapped:
             content_rows.append(paint(line, fg=(203, 213, 225)))
 
@@ -991,7 +991,8 @@ def _render_carousel_body(state: TUIState, width: int, height: int, now: float) 
 
     # On tall screens (>=42 body rows), show a Digest Focus header strip and a Deck Overview roster below.
     tall_mode = height >= 42
-    focus_banner = _render_focus_banner(state, card_w, width) if tall_mode else []
+    focus_max_lines = max(4, min(8, height // 10))
+    focus_banner = _render_focus_banner(state, card_w, width, max_lines=focus_max_lines) if tall_mode else []
     roster_reserve = min(len(recs) + 4, max(7, height // 4)) if (tall_mode and len(recs) > 1) else 0
     card_max_h = max(16, height - len(focus_banner) - roster_reserve - (3 if tall_mode else 1))
 
@@ -1203,9 +1204,16 @@ def _render_profile_body(state: TUIState, width: int, height: int) -> list[str]:
     lines.append(pad + paint(meta, fg=(148, 163, 184)))
     lines.append("")
 
+    overview = str(digest.get("overview") or "").strip()
+    if overview:
+        lines.append(pad + paint("DIGEST OVERVIEW", fg=(52, 211, 153), bold=True))
+        for ln in textwrap.wrap(overview, width=inner - 2):
+            lines.append(pad + paint("│ ", fg=(52, 211, 153)) + paint(ln, fg=(241, 245, 249)))
+        lines.append("")
+
     summary = str(profile.get("summary") or "").strip()
     if summary:
-        lines.append(pad + paint("SUMMARY", fg=(56, 189, 248), bold=True))
+        lines.append(pad + paint("PROFILE SUMMARY", fg=(56, 189, 248), bold=True))
         for ln in textwrap.wrap(summary, width=inner - 2):
             lines.append(pad + paint("│ ", fg=(51, 65, 85)) + paint(ln, fg=(226, 232, 240)))
         lines.append("")
