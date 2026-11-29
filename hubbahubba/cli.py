@@ -24,6 +24,7 @@ from .tty import (
     render_status_rich,
     should_use_rich,
 )
+from .tui import run_tui
 
 
 def _parse_date(raw: str | None) -> date | None:
@@ -100,6 +101,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.json:
         payload = {k: v for k, v in result.items() if k != "markdown"}
         print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif args.tui and sys.stdout.isatty():
+        return run_tui(config, target_date=str(result.get("date") or ""), no_anim=args.no_anim)
     elif use_rich:
         print(render_digest_rich(result, color=True), end="")
     else:
@@ -167,8 +170,15 @@ def _cmd_rank(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_browse(args: argparse.Namespace) -> int:
+    config = load_config()
+    return run_tui(config, target_date=args.date, no_anim=args.no_anim)
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     config = load_config()
+    if args.tui:
+        return run_tui(config, target_date=args.date, no_anim=args.no_anim)
     use_rich = should_use_rich(sys.stdout, plain=args.plain, force_color=args.color)
 
     if args.json:
@@ -348,7 +358,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Suggest trending GitHub repositories from nightly autodream logs.",
     )
     parser.add_argument("--version", action="version", version=f"hubbahubba {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    p_browse = sub.add_parser(
+        "browse",
+        aliases=["tui"],
+        help="Launch the interactive animated card TUI to browse digests",
+    )
+    p_browse.add_argument("date", nargs="?", help="Optional digest date (YYYY-MM-DD)")
+    p_browse.add_argument("--no-anim", action="store_true", help="Disable slide and shimmer animations")
+    p_browse.set_defaults(func=_cmd_browse)
 
     p_run = sub.add_parser("run", help="Run the full pipeline (extract -> fetch -> rank -> digest)")
     p_run.add_argument("--days", type=int, help="Trailing autodream days to analyze")
@@ -363,6 +382,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--json", action="store_true", help="Print JSON output instead of formatted digest")
     p_run.add_argument("--plain", "--markdown", dest="plain", action="store_true", help="Emit plain Markdown without ANSI colors")
     p_run.add_argument("--color", action="store_true", help="Force rich ANSI terminal output even when piped")
+    p_run.add_argument("--tui", action="store_true", help="Open the interactive card TUI after the run finishes")
+    p_run.add_argument("--no-anim", action="store_true", help="Disable TUI animations (with --tui)")
     p_run.add_argument("--open", action="store_true", help="Open generated digest via HUBBAHUBBA_OPEN")
     p_run.set_defaults(func=_cmd_run)
 
@@ -398,6 +419,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--json", action="store_true", help="Show raw JSON instead of formatted digest")
     p_show.add_argument("--plain", "--markdown", dest="plain", action="store_true", help="Show plain Markdown without ANSI colors")
     p_show.add_argument("--color", action="store_true", help="Force rich ANSI terminal output even when piped")
+    p_show.add_argument("--tui", "-i", action="store_true", help="Open the interactive card TUI")
+    p_show.add_argument("--no-anim", action="store_true", help="Disable TUI animations (with --tui)")
     p_show.set_defaults(func=_cmd_show)
 
     p_dis = sub.add_parser("dismiss", help="Permanently hide a repository from future suggestions")
@@ -434,6 +457,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not args.command:
+        config = load_config()
+        if sys.stdin.isatty() and sys.stdout.isatty() and _latest_digest_path(config.digests_dir, ext=".json"):
+            return run_tui(config)
+        parser.print_help()
+        return 0
     try:
         return int(args.func(args))
     except (EngineError, PipelineError, ValueError) as exc:

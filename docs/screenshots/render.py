@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from hubbahubba.tty import OSC8_RE, render_digest_rich, render_dry_run_rich  # noqa: E402
+from hubbahubba.tui import TUIState, render_frame  # noqa: E402
 
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
@@ -121,6 +122,7 @@ MOCK_DIGEST = {
             "language": "TypeScript",
             "stars": 920,
             "stars_period_label": "215 stars this week",
+            "topics": ["react", "layout", "pointer-events"],
             "fit_score": 8,
             "bucket": "interest_match",
             "matched_ids": ["prob-2", "int-2"],
@@ -130,6 +132,21 @@ MOCK_DIGEST = {
             ),
             "how_to_try": "Inspect `packages/core/src/matrix.ts` for its zero-allocation delta helper.",
             "caveat": "Pointer Events only (no legacy mouse fallback).",
+        },
+        {
+            "full_name": "sandbox-tools/seatbelt-lint",
+            "url": "https://github.com/sandbox-tools/seatbelt-lint",
+            "description": "Static analyzer and diff viewer for macOS sandbox-exec profiles.",
+            "language": "Rust",
+            "stars": 640,
+            "stars_period_label": "178 stars this week",
+            "topics": ["macos", "sandbox", "security"],
+            "fit_score": 7,
+            "bucket": "wildcard",
+            "matched_ids": [],
+            "why_it_helps": "Flags overly permissive write rules and symlink escapes in agent sandbox profiles before runtime.",
+            "how_to_try": "Run `seatbelt-lint --strict profile.sb` on your headless runner profile.",
+            "caveat": "macOS Seatbelt syntax only (no bwrap support yet).",
         },
     ],
     "queries_sent": [
@@ -188,7 +205,9 @@ def ansi_to_html(text: str) -> str:
         emit(clean[pos : match.start()])
         pos = match.end()
         codes = [c for c in match.group(1).split(";") if c] or ["0"]
-        for code in codes:
+        idx = 0
+        while idx < len(codes):
+            code = codes[idx]
             if code == "0":
                 bold = dim = italic = False
                 fg = bg = None
@@ -198,16 +217,29 @@ def ansi_to_html(text: str) -> str:
                 dim = True
             elif code == "3":
                 italic = True
+            elif code in ("38", "48") and idx + 4 < len(codes) and codes[idx + 1] == "2":
+                rgb_css = f"rgb({codes[idx + 2]},{codes[idx + 3]},{codes[idx + 4]})"
+                if code == "38":
+                    fg = rgb_css
+                else:
+                    bg = rgb_css
+                idx += 4
             elif code in FG_COLORS:
                 fg = FG_COLORS[code]
             elif code in BG_COLORS:
                 bg = BG_COLORS[code]
+            idx += 1
     emit(clean[pos:])
     return "".join(out)
 
 
-def build_html(command: str, ansi_output: str) -> str:
-    body = ansi_to_html(ansi_output.strip("\n"))
+def build_html(command: str | None, ansi_output: str, title: str = "hubbahubba — zsh") -> str:
+    body = ansi_to_html(ansi_output.replace("\r\n", "\n").strip("\n"))
+    prompt_line = (
+        f'<span class="prompt">❯</span> <span class="cmd">{html.escape(command)}</span>\n\n'
+        if command
+        else ""
+    )
     return f"""<!doctype html>
 <html>
 <head>
@@ -281,11 +313,9 @@ def build_html(command: str, ansi_output: str) -> str:
         <span class="dot r"></span>
         <span class="dot y"></span>
         <span class="dot g"></span>
-        <span class="title">hubbahubba — zsh</span>
+        <span class="title">{html.escape(title)}</span>
       </div>
-      <pre><span class="prompt">❯</span> <span class="cmd">{html.escape(command)}</span>
-
-{body}</pre>
+      <pre>{prompt_line}{body}</pre>
     </div>
   </div>
 </body>
@@ -303,6 +333,9 @@ def capture(html_text: str, out_png: Path, *, width: int = 1040, height: int = 1
             [
                 str(CHROME),
                 "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                f"--user-data-dir={Path(tmp) / 'chrome-profile'}",
                 "--disable-gpu",
                 "--hide-scrollbars",
                 "--force-device-scale-factor=2",
@@ -345,12 +378,24 @@ def main() -> int:
     out_dir = Path(__file__).resolve().parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    digest_ansi = render_digest_rich(MOCK_DIGEST, width=92, color=True)
+    digest_for_static = dict(MOCK_DIGEST)
+    digest_for_static["recommendations"] = MOCK_DIGEST["recommendations"][:2]
+    digest_ansi = render_digest_rich(digest_for_static, width=92, color=True)
     dry_ansi = render_dry_run_rich(MOCK_DRY_RUN, width=92, color=True)
+
+    tui_state = TUIState(
+        digests=[("2026-11-28", MOCK_DIGEST)],
+        saved_repos={"gridcraft/zoom-pointer"},
+        anim_enabled=True,
+        shimmer_phase=0.32,
+        anim_start=0.0,
+    )
+    tui_ansi = render_frame(tui_state, 122, 31, now=10.0)
 
     capture(build_html("hubbahubba run", digest_ansi), out_dir / "digest.png", width=980, height=1600)
     capture(build_html("hubbahubba run --dry-run", dry_ansi), out_dir / "dry-run.png", width=980, height=1100)
-    print(f"Wrote {out_dir / 'digest.png'} and {out_dir / 'dry-run.png'}")
+    capture(build_html(None, tui_ansi, title="hubbahubba browse"), out_dir / "tui.png", width=1240, height=900)
+    print(f"Wrote {out_dir / 'digest.png'}, {out_dir / 'dry-run.png'}, and {out_dir / 'tui.png'}")
     return 0
 
 

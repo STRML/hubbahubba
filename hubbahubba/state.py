@@ -125,6 +125,15 @@ class StateStore:
         )
         _write_jsonl_atomic(self.dismissed_path, rows)
 
+    def undismiss(self, full_name: str) -> None:
+        key = full_name.strip().lower()
+        rows = [
+            r
+            for r in _read_jsonl(self.dismissed_path)
+            if str(r.get("full_name") or "").strip().lower() != key
+        ]
+        _write_jsonl_atomic(self.dismissed_path, rows)
+
     def load_saved(self) -> list[dict[str, object]]:
         return _read_jsonl(self.saved_path)
 

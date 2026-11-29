@@ -10,9 +10,11 @@
 
 Outbound GitHub queries pass through a local privacy firewall first, and you can inspect every query with `--dry-run` before anything hits the network.
 
-![hubbahubba run output on mocked data: header card, extracted problems and interests, two ranked trending repo cards, and outbound query audit](docs/screenshots/digest.png)
+![hubbahubba browse interactive TUI on mocked data: TrueColor gradient repo card, peeking carousel neighbors, fit meter, matched problems, and keybinding bar](docs/screenshots/tui.png)
 
-*Terminal output on synthetic data (rendered by [`docs/screenshots/render.py`](docs/screenshots/render.py)). Repo titles and URLs are clickable OSC 8 hyperlinks.*
+*Interactive card browser (`hubbahubba browse`, or bare `hubbahubba`) on synthetic data (rendered by [`docs/screenshots/render.py`](docs/screenshots/render.py)). Slide between cards with `←`/`→`, press `Enter` to open in your browser, `s` to save, `x` to dismiss (`u` to undo), `v` to toggle split list view, and `p` for your extracted profile.*
+
+![hubbahubba run output on mocked data: header card, extracted problems and interests, two ranked trending repo cards, and outbound query audit](docs/screenshots/digest.png)
 
 ## How it works
 
@@ -85,15 +87,16 @@ hubbahubba status
 hubbahubba run --dry-run
 ```
 
-Run a full digest (override engine or model per run, or set defaults in config):
+Run a full digest or open the interactive card browser:
 
 ```bash
-hubbahubba run                                           # uses configured engine (default: claude)
+hubbahubba run --tui                                     # run, then open the animated card TUI
+hubbahubba browse                                        # browse digests in the TUI (alias: `hubbahubba`)
 hubbahubba run --engine claude --model claude-sonnet-4-6
 hubbahubba run --engine omp --model deepseek/flash
 hubbahubba run --engine codex --model gpt-5.2
 hubbahubba run --agent-cmd "ollama run qwen3"            # reads prompt from stdin
-hubbahubba show                                          # re-display latest digest (--plain for raw Markdown)
+hubbahubba show                                          # static rich output (--plain for raw Markdown)
 ```
 
 Track feedback so future runs stop suggesting noise:

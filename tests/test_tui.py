@@ -1,0 +1,181 @@
+"""Offline tests for the animated card TUI renderer and interaction state machine."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from hubbahubba.state import StateStore
+from hubbahubba.tty import strip_ansi
+from hubbahubba.tui import TUIState, handle_key, render_frame, slice_ansi_line
+
+DIGEST_A = {
+    "date": "2026-11-28",
+    "engine": "claude (sonnet)",
+    "corpus": {"start_date": "2026-11-15", "end_date": "2026-11-28", "days_found": 14, "sessions_scanned": 68},
+    "profile": {
+        "summary": "Building local inference servers and React grid tools.",
+        "problems": [
+            {"id": "prob-1", "title": "Prefix-cache hit rate drops after swaps", "detail": "Warm KV cache evicts.", "urgency": "high", "status": "blocked"},
+            {"id": "prob-2", "title": "Drag handles drift at 125% zoom", "detail": "Transform scaling mismatch.", "urgency": "medium", "status": "dropped"},
+        ],
+        "interests": [
+            {"id": "int-1", "topic": "Paged KV cache", "detail": "Speculative decoding on Apple Silicon.", "weight": "high"},
+        ],
+    },
+    "candidates_evaluated": 38,
+    "recommendations": [
+        {
+            "full_name": "inference-lab/prefix-lru",
+            "url": "https://github.com/inference-lab/prefix-lru",
+            "description": "Multi-slot radix prefix cache for MLX servers.",
+            "language": "Python",
+            "stars": 1840,
+            "stars_period_label": "492 stars this week",
+            "topics": ["mlx", "kv-cache"],
+            "fit_score": 9,
+            "bucket": "problem_solver",
+            "matched_ids": ["prob-1", "int-1"],
+            "why_it_helps": "Pins warm KV prefixes across model swaps in `src/radix_pool.py`.",
+            "how_to_try": "Run `pytest benchmarks/swap_ttft.py`.",
+            "caveat": "Early v0.3 release.",
+        },
+        {
+            "full_name": "gridcraft/zoom-pointer",
+            "url": "https://github.com/gridcraft/zoom-pointer",
+            "description": "Transform-aware pointer capture math for DOM layouts.",
+            "language": "TypeScript",
+            "stars": 920,
+            "stars_period_label": "215 stars this week",
+            "topics": ["react", "drag-and-drop"],
+            "fit_score": 8,
+            "bucket": "interest_match",
+            "matched_ids": ["prob-2"],
+            "why_it_helps": "Normalizes pointer deltas under browser zoom.",
+            "how_to_try": "Inspect `packages/core/src/matrix.ts`.",
+            "caveat": "",
+        },
+        {
+            "full_name": "sandbox-tools/seatbelt-lint",
+            "url": "https://github.com/sandbox-tools/seatbelt-lint",
+            "description": "Static analyzer for macOS sandbox-exec profiles.",
+            "language": "Rust",
+            "stars": 510,
+            "stars_period_label": "140 stars this week",
+            "topics": ["macos", "sandbox"],
+            "fit_score": 7,
+            "bucket": "wildcard",
+            "matched_ids": [],
+            "why_it_helps": "Catches overly broad write rules before running headless agents.",
+            "how_to_try": "Run `seatbelt-lint profile.sb`.",
+            "caveat": "",
+        },
+    ],
+    "queries_sent": [{"query": "mlx kv cache prefix", "language": "python"}],
+    "queries_rejected": [],
+}
+
+DIGEST_B = {
+    "date": "2026-11-27",
+    "engine": "claude (sonnet)",
+    "corpus": {"start_date": "2026-11-14", "end_date": "2026-11-27", "days_found": 14, "sessions_scanned": 51},
+    "profile": {"summary": "Earlier digest.", "problems": [], "interests": []},
+    "candidates_evaluated": 20,
+    "recommendations": [DIGEST_A["recommendations"][1]],
+    "queries_sent": [],
+    "queries_rejected": [],
+}
+
+
+class TestTUI(unittest.TestCase):
+    def test_slice_ansi_line_preserves_visible_slice(self) -> None:
+        styled = "\x1b[38;2;56;189;248mhello world\x1b[0m"
+        sliced = slice_ansi_line(styled, 6, 5)
+        self.assertEqual(strip_ansi(sliced), "world")
+
+    def test_renders_carousel_peek_split_profile_help_and_slide_frames(self) -> None:
+        state = TUIState(digests=[("2026-11-28", DIGEST_A)], anim_enabled=True, anim_start=10.0)
+
+        # Wide terminal with peeking neighbor cards, mid-slide & settled
+        for ts in (10.05, 10.12, 10.50):
+            frame = render_frame(state, 128, 32, now=ts)
+            lines = frame.split("\r\n")
+            self.assertEqual(len(lines), 32)
+            plain = strip_ansi(frame)
+            self.assertIn("HUBBAHUBBA", plain)
+            self.assertIn("prefix-lru", plain)
+
+        # Compact terminal
+        compact = render_frame(state, 72, 22, now=10.50)
+        self.assertEqual(len(compact.split("\r\n")), 22)
+
+        # Split view
+        state.view_mode = "split"
+        split = render_frame(state, 110, 30, now=10.50)
+        self.assertIn("REPOSITORIES", strip_ansi(split))
+        self.assertIn("zoom-pointer", strip_ansi(split))
+
+        # Profile view
+        state.view_mode = "profile"
+        prof = render_frame(state, 100, 30, now=10.50)
+        self.assertIn("PROBLEMS OBSERVED", strip_ansi(prof))
+        self.assertIn("OUTBOUND GITHUB QUERIES", strip_ansi(prof))
+
+        # Help overlay
+        state.show_help = True
+        helped = render_frame(state, 100, 30, now=10.50)
+        self.assertIn("KEYBOARD SHORTCUTS", strip_ansi(helped))
+
+    def test_keybindings_navigation_save_dismiss_undo_filter_and_dates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state")
+            state = TUIState(digests=[("2026-11-28", DIGEST_A), ("2026-11-27", DIGEST_B)])
+            opened: list[str] = []
+            copied: list[str] = []
+
+            # Navigate cards right / jump / left
+            self.assertTrue(handle_key("right", state, store, now=1.0))
+            self.assertEqual(state.selected_idx, 1)
+            self.assertTrue(handle_key("3", state, store, now=2.0))
+            self.assertEqual(state.selected_idx, 2)
+            self.assertTrue(handle_key("left", state, store, now=3.0))
+            self.assertEqual(state.selected_idx, 1)
+
+            # Open & copy
+            self.assertTrue(handle_key("o", state, store, now=4.0, opener=lambda u: opened.append(u) or True))
+            self.assertEqual(opened, ["https://github.com/gridcraft/zoom-pointer"])
+            self.assertTrue(handle_key("c", state, store, now=5.0, copier=lambda u: copied.append(u) or True))
+            self.assertEqual(copied, ["https://github.com/gridcraft/zoom-pointer"])
+
+            # Save persists
+            self.assertTrue(handle_key("s", state, store, now=6.0))
+            self.assertIn("gridcraft/zoom-pointer", state.saved_repos)
+            self.assertEqual(len(store.load_saved()), 1)
+
+            # Dismiss persists, undo restores both state & store
+            self.assertTrue(handle_key("x", state, store, now=7.0))
+            self.assertIn("gridcraft/zoom-pointer", store.load_dismissed())
+            self.assertTrue(handle_key("u", state, store, now=8.0))
+            self.assertNotIn("gridcraft/zoom-pointer", store.load_dismissed())
+
+            # Filter cycling
+            self.assertTrue(handle_key("f", state, store, now=9.0))
+            self.assertEqual(state.active_filter, "problem_solver")
+            self.assertEqual(len(state.visible_recs()), 1)
+
+            # Reset filter to all & switch date
+            state.filter_idx = 0
+            self.assertTrue(handle_key("[", state, store, now=10.0))
+            self.assertEqual(state.current_date, "2026-11-27")
+
+            # Toggle views & quit
+            self.assertTrue(handle_key("v", state, store, now=11.0))
+            self.assertEqual(state.view_mode, "split")
+            self.assertTrue(handle_key("p", state, store, now=12.0))
+            self.assertEqual(state.view_mode, "profile")
+            self.assertFalse(handle_key("q", state, store, now=13.0))
+
+
+if __name__ == "__main__":
+    unittest.main()
