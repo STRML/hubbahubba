@@ -9,7 +9,7 @@ import unittest
 
 from hubbahubba.state import StateStore
 from hubbahubba.tty import strip_ansi
-from hubbahubba.tui import TUIState, handle_key, render_frame, slice_ansi_line
+from hubbahubba.tui import RefreshJob, TUIState, handle_key, render_frame, slice_ansi_line
 
 DIGEST_A = {
     "date": "2026-11-28",
@@ -275,13 +275,41 @@ class TestTUI(unittest.TestCase):
             self.assertIn("RELEASE RADAR", prof_frame)
             self.assertIn("v0.4.0", prof_frame)
 
-            # Stale banner & R hot-refresh trigger
+            # Stale banner, in-TUI update modal, and live in-TUI refresh progress overlay
             state.view_mode = "carousel"
             state.stale_reason = "digest is 2 days old (2026-11-27)"
-            stale_frame = strip_ansi(render_frame(state, 110, 32, now=9.0))
+            state.refresh_prompt = True
+            modal_frame = strip_ansi(render_frame(state, 110, 32, now=9.0))
+            self.assertIn("UPDATE AVAILABLE", modal_frame)
+            self.assertIn("Refresh now", modal_frame)
+            self.assertIn("Browse cached", modal_frame)
+
+            # Esc dismisses modal back to cached deck with top banner
+            self.assertTrue(handle_key("esc", state, store, now=9.2))
+            self.assertFalse(state.refresh_prompt)
+            stale_frame = strip_ansi(render_frame(state, 110, 32, now=9.3))
             self.assertIn("press R to refresh", stale_frame)
-            self.assertFalse(handle_key("R", state, store, now=9.5))
-            self.assertTrue(state.refresh_requested)
+
+            # Pressing R launches live in-TUI refresh progress modal
+            fake_job = RefreshJob(
+                started_at=9.0,
+                stages=[
+                    {"index": 1, "total": 3, "label": "Collecting corpus", "status": "done", "started_at": 9.0, "elapsed": 1.2},
+                    {"index": 2, "total": 3, "label": "Fetching GitHub & HN", "status": "running", "started_at": 10.2, "elapsed": 0.0},
+                ],
+                notes=["Fetching 6 sanitized queries..."],
+            )
+            self.assertTrue(handle_key("R", state, store, now=9.5, refresher=lambda: fake_job))
+            self.assertIs(state.refresh_job, fake_job)
+            prog_frame = strip_ansi(render_frame(state, 110, 32, now=11.0))
+            self.assertIn("REFRESHING DIGEST", prog_frame)
+            self.assertIn("Collecting corpus", prog_frame)
+            self.assertIn("Fetching GitHub & HN", prog_frame)
+
+            # First-run empty state renders cleanly without crashing
+            empty_state = TUIState(digests=[], refresh_prompt=True)
+            empty_frame = strip_ansi(render_frame(empty_state, 100, 30, now=1.0))
+            self.assertIn("FIRST RUN", empty_frame)
 
 
 if __name__ == "__main__":

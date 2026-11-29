@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import math
@@ -26,15 +27,17 @@ import subprocess
 import sys
 import termios
 import textwrap
+import threading
 import time
 import tty as term_tty
+from typing import Iterator
 import webbrowser
 
 from .config import Config
 from .github import GitHubClient, clean_readme_excerpt
 from .pipeline import check_digest_freshness, run_pipeline
 from .state import StateStore
-from .tty import INLINE_CODE_RE, StageProgress, strip_ansi, visible_len
+from .tty import INLINE_CODE_RE, SPINNER_FRAMES, strip_ansi, visible_len
 
 RGB = tuple[int, int, int]
 
@@ -264,6 +267,60 @@ DISMISS_REASONS: dict[str, str] = {
 
 
 @dataclass
+class RefreshJob:
+    """Thread-safe state for an in-TUI background pipeline refresh."""
+
+    started_at: float
+    stages: list[dict[str, object]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    done: bool = False
+    error: str | None = None
+    result_date: str | None = None
+    result_count: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @contextmanager
+    def stage(self, index: int, total: int, label: str) -> Iterator[None]:
+        t0 = time.monotonic()
+        entry: dict[str, object] = {
+            "index": index,
+            "total": total,
+            "label": label,
+            "status": "running",
+            "started_at": t0,
+            "elapsed": 0.0,
+        }
+        with self._lock:
+            self.stages.append(entry)
+        try:
+            yield
+        except Exception:
+            with self._lock:
+                entry["status"] = "error"
+                entry["elapsed"] = time.monotonic() - t0
+            raise
+        else:
+            with self._lock:
+                entry["status"] = "done"
+                entry["elapsed"] = time.monotonic() - t0
+
+    def note(self, message: str) -> None:
+        with self._lock:
+            self.notes.append(message)
+            if len(self.notes) > 4:
+                self.notes = self.notes[-4:]
+
+    def snapshot(self) -> tuple[list[dict[str, object]], list[str], bool, str | None]:
+        with self._lock:
+            return (
+                [dict(s) for s in self.stages],
+                list(self.notes),
+                self.done,
+                self.error,
+            )
+
+
+@dataclass
 class TUIState:
     digests: list[tuple[str, dict[str, object]]]
     digest_idx: int = 0
@@ -281,6 +338,8 @@ class TUIState:
     eval_copied: bool = False
     dismiss_prompt_repo: str | None = None
     stale_reason: str | None = None
+    refresh_prompt: bool = False
+    refresh_job: RefreshJob | None = None
     refresh_requested: bool = False
     toast_text: str = ""
     toast_color: RGB = (56, 189, 248)
@@ -295,10 +354,14 @@ class TUIState:
 
     @property
     def current_date(self) -> str:
+        if not self.digests:
+            return "no digest"
         return self.digests[self.digest_idx][0]
 
     @property
     def current_digest(self) -> dict[str, object]:
+        if not self.digests:
+            return {}
         return self.digests[self.digest_idx][1]
 
     @property
@@ -1423,6 +1486,227 @@ def _render_eval_body(state: TUIState, width: int, height: int) -> list[str]:
     return rows[:height]
 
 
+def _overlay_modal_box(
+    rows: list[str],
+    box_lines: list[str],
+    box_w: int,
+    width: int,
+    height: int,
+) -> list[str]:
+    start_y = max(1, (height - len(box_lines)) // 2)
+    start_x = max(0, (width - box_w) // 2)
+    # Softly dim backdrop lines behind the modal for crisp visual depth
+    out = [
+        paint(strip_ansi(line), fg=(51, 65, 85)) if line.strip() else line
+        for line in rows
+    ]
+    for i, b_line in enumerate(box_lines):
+        y = start_y + i
+        if 0 <= y < len(out):
+            out[y] = pad_to((" " * start_x) + b_line, width)
+    return out
+
+
+def _overlay_refresh_prompt(
+    rows: list[str],
+    state: TUIState,
+    width: int,
+    height: int,
+) -> list[str]:
+    """Fancy animated modal prompting to refresh a stale/older digest (or first run)."""
+    has_digests = bool(state.digests)
+    box_w = min(72, width - 4)
+    inner = max(36, box_w - 4)
+    grad_a: RGB = (250, 204, 21) if has_digests else (56, 189, 248)
+    grad_b: RGB = (56, 189, 248) if has_digests else (168, 85, 247)
+
+    if has_digests:
+        badge = paint(" ✦ UPDATE AVAILABLE ", fg=(9, 13, 18), bg=(250, 204, 21), bold=True)
+        headline = paint(f"Digest {state.current_date} can be refreshed", fg=(248, 250, 252), bold=True)
+        reason_line = str(state.stale_reason or "A newer digest is available.")
+        detail = (
+            "Refresh now to pull fresh GitHub Trending, Show HN threads, "
+            "Release Radar updates, and your latest taste feedback."
+        )
+    else:
+        badge = paint(" ◆ FIRST RUN ", fg=(9, 13, 18), bg=(56, 189, 248), bold=True)
+        headline = paint("No hubbahubba digest found yet", fg=(248, 250, 252), bold=True)
+        reason_line = "Generate your first digest right inside the TUI."
+        detail = (
+            "Scans your recent activity, scrubs outbound queries through the local "
+            "privacy firewall, and ranks trending GitHub + Show HN repos."
+        )
+
+    btn_primary = paint("  ↵ / R  Refresh now  ", fg=(9, 13, 18), bg=(52, 211, 153), bold=True)
+    if has_digests:
+        btn_secondary = paint("  Esc / b  Browse cached  ", fg=(226, 232, 240), bg=(30, 41, 59), bold=True)
+    else:
+        btn_secondary = paint("  q  Quit  ", fg=(203, 213, 225), bg=(30, 41, 59), bold=True)
+    buttons = f"{btn_primary}    {btn_secondary}"
+    btn_pad = " " * max(0, (inner - visible_len(buttons)) // 2)
+
+    content: list[str] = [
+        f"{badge}  {headline}",
+        "__DIV__",
+        "",
+        paint("  ▸ ", fg=grad_a, bold=True) + paint(truncate_plain(reason_line, inner - 4), fg=(250, 204, 21) if has_digests else (103, 232, 249), bold=True),
+        "",
+    ]
+    for ln in textwrap.wrap(detail, width=max(24, inner - 4)):
+        content.append("  " + paint(ln, fg=(203, 213, 225)))
+    content.extend(["", btn_pad + buttons, ""])
+
+    shimmer = state.anim_enabled
+    box: list[str] = [
+        paint("╭", fg=grad_a)
+        + gradient_rule(box_w - 2, grad_a, grad_b, phase=state.shimmer_phase, ch="─", shimmer=shimmer)
+        + paint("╮", fg=grad_b)
+    ]
+    for item in content:
+        if item == "__DIV__":
+            box.append(
+                paint("├", fg=grad_a)
+                + gradient_rule(box_w - 2, (51, 65, 85), (71, 85, 105), ch="─", shimmer=False)
+                + paint("┤", fg=grad_b)
+            )
+        else:
+            clipped = slice_ansi_line(item, 0, inner) if visible_len(item) > inner else pad_to(item, inner)
+            box.append(f"{paint('│', fg=grad_a)} {clipped} {paint('│', fg=grad_b)}")
+    box.append(
+        paint("╰", fg=grad_a)
+        + gradient_rule(box_w - 2, grad_a, grad_b, phase=(state.shimmer_phase + 0.5) % 1.0, ch="─", shimmer=shimmer)
+        + paint("╯", fg=grad_b)
+    )
+    return _overlay_modal_box(rows, box, box_w, width, height)
+
+
+def _overlay_refresh_progress(
+    rows: list[str],
+    state: TUIState,
+    width: int,
+    height: int,
+    now: float,
+) -> list[str]:
+    """Live animated in-TUI pipeline refresh progress modal."""
+    job = state.refresh_job
+    if job is None:
+        return rows
+    stages, notes, done, error = job.snapshot()
+    box_w = min(78, width - 4)
+    inner = max(40, box_w - 4)
+
+    grad_a: RGB = (248, 113, 113) if error else (16, 185, 129)
+    grad_b: RGB = (250, 204, 21) if error else (56, 189, 248)
+    spinner = SPINNER_FRAMES[int(now * 10) % len(SPINNER_FRAMES)]
+    total_elapsed = max(0.0, now - job.started_at)
+
+    if error:
+        badge = paint(" ✗ REFRESH FAILED ", fg=(9, 13, 18), bg=(248, 113, 113), bold=True)
+        right = paint(f"{total_elapsed:.1f}s", fg=(148, 163, 184))
+    else:
+        badge = paint(f" {spinner} REFRESHING DIGEST ", fg=(9, 13, 18), bg=(56, 189, 248), bold=True)
+        right = paint(f"elapsed {total_elapsed:.1f}s", fg=(148, 163, 184))
+    hgap = inner - visible_len(badge) - visible_len(right)
+    header = f"{badge}{' ' * max(2, hgap)}{right}"
+
+    # Animated traveling wave progress bar
+    bar_w = max(20, inner - 2)
+    wave_bar = " " + gradient_rule(
+        bar_w,
+        grad_a,
+        grad_b,
+        phase=(now * 0.55) % 1.0,
+        ch="━",
+        shimmer=state.anim_enabled and not error,
+    )
+
+    content: list[str] = [header, "__DIV__", "", wave_bar, ""]
+
+    expected_labels = [
+        (1, 3, "Collecting activity corpus & extracting profile"),
+        (2, 3, "Fetching GitHub Trending, Search & HN threads"),
+        (3, 3, "Ranking candidates against your profile"),
+    ]
+    by_idx = {int(s["index"]): s for s in stages}
+    for idx, total, default_lbl in expected_labels:
+        st = by_idx.get(idx)
+        if st is None:
+            line = (
+                paint("  ○ ", fg=(71, 85, 105))
+                + paint(f"[{idx}/{total}] ", fg=(71, 85, 105))
+                + paint(default_lbl, fg=(100, 116, 139))
+            )
+        else:
+            status = str(st.get("status") or "running")
+            lbl = truncate_plain(str(st.get("label") or default_lbl), inner - 22)
+            if status == "done":
+                el = float(st.get("elapsed") or 0.0)
+                line = (
+                    paint("  ✓ ", fg=(74, 222, 128), bold=True)
+                    + paint(f"[{idx}/{total}] ", fg=(52, 211, 153), bold=True)
+                    + paint(lbl, fg=(226, 232, 240))
+                    + paint(f"  {el:.1f}s", fg=(100, 116, 139))
+                )
+            elif status == "error":
+                line = (
+                    paint("  ✗ ", fg=(248, 113, 113), bold=True)
+                    + paint(f"[{idx}/{total}] ", fg=(248, 113, 113), bold=True)
+                    + paint(lbl, fg=(248, 113, 113))
+                )
+            else:
+                el = max(0.0, now - float(st.get("started_at") or now))
+                line = (
+                    paint(f"  {spinner} ", fg=(56, 189, 248), bold=True)
+                    + paint(f"[{idx}/{total}] ", fg=(56, 189, 248), bold=True)
+                    + paint(lbl, fg=(248, 250, 252), bold=True)
+                    + paint(f"  {el:.1f}s", fg=(56, 189, 248))
+                )
+        content.append(line)
+
+    if notes and not error:
+        content.append("")
+        content.append("  " + paint(truncate_plain(notes[-1], inner - 4), fg=(148, 163, 184), italic=True))
+
+    if error:
+        content.append("")
+        for ln in textwrap.wrap(error, width=max(24, inner - 4))[:3]:
+            content.append("  " + paint(ln, fg=(248, 113, 113)))
+        content.append("")
+        retry_btn = paint("  R  Retry  ", fg=(9, 13, 18), bg=(52, 211, 153), bold=True)
+        back_btn = paint("  Esc  Back  ", fg=(226, 232, 240), bg=(30, 41, 59), bold=True)
+        btns = f"{retry_btn}   {back_btn}"
+        content.append((" " * max(0, (inner - visible_len(btns)) // 2)) + btns)
+    else:
+        content.append("")
+        content.append(
+            "  " + paint("Running locally in background — results will slide in automatically", fg=(100, 116, 139))
+        )
+
+    content.append("")
+    shimmer = state.anim_enabled and not error
+    box = [
+        paint("╭", fg=grad_a)
+        + gradient_rule(box_w - 2, grad_a, grad_b, phase=state.shimmer_phase, ch="─", shimmer=shimmer)
+        + paint("╮", fg=grad_b)
+    ]
+    for item in content:
+        if item == "__DIV__":
+            box.append(
+                paint("├", fg=grad_a)
+                + gradient_rule(box_w - 2, (51, 65, 85), (71, 85, 105), ch="─", shimmer=False)
+                + paint("┤", fg=grad_b)
+            )
+        else:
+            clipped = slice_ansi_line(item, 0, inner) if visible_len(item) > inner else pad_to(item, inner)
+            box.append(f"{paint('│', fg=grad_a)} {clipped} {paint('│', fg=grad_b)}")
+    box.append(
+        paint("╰", fg=grad_a)
+        + gradient_rule(box_w - 2, grad_a, grad_b, phase=(state.shimmer_phase + 0.5) % 1.0, ch="─", shimmer=shimmer)
+        + paint("╯", fg=grad_b)
+    )
+    return _overlay_modal_box(rows, box, box_w, width, height)
+
+
 def _overlay_help(rows: list[str], width: int, height: int) -> list[str]:
     box_w = min(68, width - 4)
     entries = [
@@ -1506,7 +1790,11 @@ def render_frame(state: TUIState, width: int, height: int, *, now: float | None 
         body = _render_carousel_body(state, width, body_h, ts)
 
     rows = top + body + footer
-    if state.show_help:
+    if state.refresh_job is not None:
+        rows = _overlay_refresh_progress(rows, state, width, height, ts)
+    elif state.refresh_prompt:
+        rows = _overlay_refresh_prompt(rows, state, width, height)
+    elif state.show_help:
         rows = _overlay_help(rows, width, height)
 
     return "\r\n".join(rows[:height])
@@ -1566,8 +1854,42 @@ def handle_key(
     copier=_copy_to_clipboard,
     starrer=None,
     inspector=None,
+    refresher=None,
 ) -> bool:
     """Process one logical key event. Returns False to exit the TUI."""
+    if state.refresh_job is not None:
+        if key == "ctrl-c":
+            return False
+        if state.refresh_job.error:
+            if key in ("r", "R", "enter"):
+                state.refresh_job = None
+                if refresher is not None:
+                    state.refresh_job = refresher()
+                else:
+                    state.refresh_requested = True
+                return True
+            if key in ("esc", "q"):
+                state.refresh_job = None
+                return bool(state.digests)
+        return True
+
+    if state.refresh_prompt:
+        if key == "ctrl-c":
+            return False
+        if key in ("enter", "r", "R", "y", "Y"):
+            state.refresh_prompt = False
+            if refresher is not None:
+                state.refresh_job = refresher()
+            else:
+                state.refresh_requested = True
+            return True
+        if key in ("esc", "n", "N", "b", "B", " "):
+            state.refresh_prompt = False
+            return bool(state.digests)
+        if key == "q":
+            return False
+        return True
+
     if state.dismiss_prompt_repo:
         target_repo = state.dismiss_prompt_repo
         if key in ("esc", "q"):
@@ -1596,6 +1918,9 @@ def handle_key(
         return True
 
     if key == "R":
+        if refresher is not None:
+            state.refresh_job = refresher()
+            return True
         state.refresh_requested = True
         return False
 
@@ -1847,11 +2172,39 @@ def _read_key(fd: int, timeout: float) -> str | None:
     return ch[0] if ch else None
 
 
+def _start_refresh_job(config: Config) -> RefreshJob:
+    job = RefreshJob(started_at=time.monotonic())
+
+    def _worker() -> None:
+        try:
+            refreshed = run_pipeline(
+                config,
+                force=True,
+                on_progress=job.note,
+                stage_ctx=job.stage,
+            )
+            recs = refreshed.get("recommendations")
+            with job._lock:
+                job.result_date = str(refreshed.get("date") or "") or None
+                job.result_count = len(recs) if isinstance(recs, list) else 0
+                job.done = True
+        except Exception as exc:
+            with job._lock:
+                job.error = str(exc)
+                job.done = True
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    return job
+
+
 def run_tui(
     config: Config,
     *,
     target_date: str | None = None,
     no_anim: bool = False,
+    auto_refresh: bool = False,
+    prompt_stale: bool = True,
 ) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("hubbahubba browse requires an interactive terminal (TTY).", file=sys.stderr)
@@ -1861,107 +2214,109 @@ def run_tui(
     gh_client = GitHubClient(config)
     motion_env = (os.environ.get("HUBBAHUBBA_MOTION") or "").strip().lower()
     anim_enabled = not no_anim and motion_env not in ("none", "off", "0")
-    pending_toast: tuple[str, RGB] | None = None
 
-    while True:
-        digests, start_idx = load_all_digests(config.digests_dir, target_date=target_date)
-        if not digests:
-            print(
-                f"No digests found in {config.digests_dir}. Run `hubbahubba run` first.",
-                file=sys.stderr,
-            )
-            return 1
+    digests, start_idx = load_all_digests(config.digests_dir, target_date=target_date)
+    saved = {str(r.get("full_name") or "").lower() for r in store.load_saved() if r.get("full_name")}
+    starred = store.load_starred()
+    dismissed = store.load_dismissed()
 
-        saved = {str(r.get("full_name") or "").lower() for r in store.load_saved() if r.get("full_name")}
-        starred = store.load_starred()
-        dismissed = store.load_dismissed()
+    now = time.monotonic()
+    stale_reason = (
+        check_digest_freshness(digests[start_idx][1], stale_days=config.stale_days)
+        if (digests and start_idx == 0 and not target_date)
+        else None
+    )
+    should_prompt = prompt_stale and not auto_refresh and (not digests or stale_reason is not None)
 
-        now = time.monotonic()
-        stale_reason = (
-            check_digest_freshness(digests[start_idx][1], stale_days=config.stale_days)
-            if start_idx == 0
-            else None
-        )
-        state = TUIState(
-            digests=digests,
-            digest_idx=start_idx,
-            saved_repos=saved,
-            starred_repos=starred,
-            dismissed_repos=dismissed,
-            stale_reason=stale_reason,
-            anim_enabled=anim_enabled,
-            anim_start=now,
-        )
-        if pending_toast:
-            state.set_toast(pending_toast[0], now, color=pending_toast[1], duration=3.0)
-            pending_toast = None
+    state = TUIState(
+        digests=digests,
+        digest_idx=start_idx,
+        saved_repos=saved,
+        starred_repos=starred,
+        dismissed_repos=dismissed,
+        stale_reason=stale_reason,
+        refresh_prompt=should_prompt,
+        refresh_job=_start_refresh_job(config) if auto_refresh else None,
+        anim_enabled=anim_enabled,
+        anim_start=now,
+    )
 
-        fd = sys.stdin.fileno()
-        old_settings = termios.tcgetattr(fd)
-        resized = [True]
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    resized = [True]
 
-        def _on_winch(_sig, _frame) -> None:
-            resized[0] = True
+    def _on_winch(_sig, _frame) -> None:
+        resized[0] = True
 
-        old_winch = signal.signal(signal.SIGWINCH, _on_winch)
+    old_winch = signal.signal(signal.SIGWINCH, _on_winch)
 
-        try:
-            term_tty.setraw(fd)
-            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
-            sys.stdout.flush()
+    try:
+        term_tty.setraw(fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+        sys.stdout.flush()
 
-            last_draw = 0.0
-            last_size = (0, 0)
-            while True:
-                now = time.monotonic()
-                in_transition = state.anim_progress(now) < 1.0
-                fps_interval = (1.0 / 32.0) if in_transition else (0.08 if anim_enabled else 0.25)
+        last_draw = 0.0
+        last_size = (0, 0)
+        while True:
+            now = time.monotonic()
 
-                if resized[0] or (now - last_draw) >= fps_interval:
-                    if anim_enabled:
-                        state.shimmer_phase = (now * 0.22) % 1.0
-                    cols, rows = shutil.get_terminal_size(fallback=(100, 30))
-                    size_changed = (cols, rows) != last_size
-                    last_size = (cols, rows)
-                    frame = render_frame(state, cols, rows, now=now)
-                    clear_seq = "\x1b[2J" if size_changed else ""
-                    sys.stdout.write(f"\x1b[?2026h\x1b[H{clear_seq}{frame}\x1b[?2026l")
-                    sys.stdout.flush()
-                    resized[0] = False
-                    last_draw = now
-
-                key = _read_key(fd, timeout=0.03 if in_transition else 0.08)
-                if key is not None:
-                    if not handle_key(
-                        key,
-                        state,
-                        store,
-                        now=time.monotonic(),
-                        starrer=gh_client.star_repository,
-                        inspector=gh_client.fetch_repo_details,
-                    ):
-                        break
+            # Check if an active background refresh job just completed cleanly
+            if state.refresh_job is not None:
+                _, _, job_done, job_err = state.refresh_job.snapshot()
+                if job_done and not job_err:
+                    new_date = state.refresh_job.result_date
+                    count = state.refresh_job.result_count
+                    new_digests, new_idx = load_all_digests(config.digests_dir, target_date=new_date)
+                    state.digests = new_digests
+                    state.digest_idx = new_idx
+                    state.selected_idx = 0
+                    state.filter_idx = 0
+                    state.view_mode = "carousel"
+                    state.stale_reason = None
+                    state.refresh_job = None
+                    state.refresh_prompt = False
+                    state.trigger_slide(1, now)
+                    state.set_toast(
+                        f"Refreshed digest for {new_date or 'today'} ({count} picks)",
+                        now,
+                        color=(52, 211, 153),
+                        duration=3.2,
+                    )
                     resized[0] = True
-        finally:
-            signal.signal(signal.SIGWINCH, old_winch)
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-            sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
-            sys.stdout.flush()
 
-        if not state.refresh_requested:
-            return 0
+            in_transition = state.anim_progress(now) < 1.0 or state.refresh_job is not None
+            fps_interval = (1.0 / 28.0) if in_transition else (0.08 if anim_enabled else 0.25)
 
-        # Run a fresh pipeline outside alt-screen so the user sees live stage progress,
-        # then drop right back into the refreshed TUI.
-        progress = StageProgress(sys.stderr)
-        try:
-            refreshed = run_pipeline(
-                config,
-                force=True,
-                on_progress=progress.note,
-                stage_ctx=progress.stage,
-            )
-            target_date = str(refreshed.get("date") or "") or None
-            pending_toast = (f"Refreshed digest for {target_date or 'today'}", (52, 211, 153))
-        except Exception as exc:
-            pending_toast = (f"Refresh failed: {exc}", (248, 113, 113))
+            if resized[0] or (now - last_draw) >= fps_interval:
+                if anim_enabled:
+                    state.shimmer_phase = (now * 0.22) % 1.0
+                cols, rows = shutil.get_terminal_size(fallback=(100, 30))
+                size_changed = (cols, rows) != last_size
+                last_size = (cols, rows)
+                frame = render_frame(state, cols, rows, now=now)
+                clear_seq = "\x1b[2J" if size_changed else ""
+                sys.stdout.write(f"\x1b[?2026h\x1b[H{clear_seq}{frame}\x1b[?2026l")
+                sys.stdout.flush()
+                resized[0] = False
+                last_draw = now
+
+            key = _read_key(fd, timeout=0.035 if in_transition else 0.08)
+            if key is not None:
+                if not handle_key(
+                    key,
+                    state,
+                    store,
+                    now=time.monotonic(),
+                    starrer=gh_client.star_repository,
+                    inspector=gh_client.fetch_repo_details,
+                    refresher=lambda: _start_refresh_job(config),
+                ):
+                    break
+                resized[0] = True
+    finally:
+        signal.signal(signal.SIGWINCH, old_winch)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+
+    return 0
