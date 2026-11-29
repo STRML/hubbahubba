@@ -44,6 +44,7 @@ Or pass `--with-report-script` when running `./install.sh` to wire it up automat
 | `HUBBAHUBBA_TOP` | `8` | Max repos per digest |
 | `HUBBAHUBBA_SINCE` | `weekly` | GitHub Trending window (`daily`, `weekly`, `monthly`) |
 | `HUBBAHUBBA_COOLDOWN_DAYS` | `30` | Days before a suggested repo can appear again |
+| `HUBBAHUBBA_STALE_DAYS` | `1` | Days before `hubbahubba` prompts to refresh a stale digest (`0` disables age check) |
 | `HUBBAHUBBA_HN` | `1` | Include Show HN GitHub launches (Algolia HN API) |
 | `HUBBAHUBBA_EXCLUDE_STARRED` | `1` | Auto-exclude repos you already starred on GitHub |
 | `HUBBAHUBBA_FILTER_SLOP` | `1` | Filter out pure-Markdown awesome-lists and prompt-only repos |

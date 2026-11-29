@@ -275,6 +275,14 @@ class TestTUI(unittest.TestCase):
             self.assertIn("RELEASE RADAR", prof_frame)
             self.assertIn("v0.4.0", prof_frame)
 
+            # Stale banner & R hot-refresh trigger
+            state.view_mode = "carousel"
+            state.stale_reason = "digest is 2 days old (2026-11-27)"
+            stale_frame = strip_ansi(render_frame(state, 110, 32, now=9.0))
+            self.assertIn("press R to refresh", stale_frame)
+            self.assertFalse(handle_key("R", state, store, now=9.5))
+            self.assertTrue(state.refresh_requested)
+
 
 if __name__ == "__main__":
     unittest.main()

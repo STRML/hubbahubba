@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Callable, ContextManager
 
+from . import DIGEST_SCHEMA_VERSION, __version__
 from .autodream import Corpus, collect_corpus, render_corpus
 from .config import Config
 from .engine import resolve_engine, run_agent_json
@@ -22,6 +23,32 @@ from .state import StateStore, write_atomic, write_json_atomic
 
 class PipelineError(RuntimeError):
     """Raised when a pipeline stage cannot proceed."""
+
+
+def check_digest_freshness(
+    digest: dict[str, object],
+    *,
+    as_of: date | None = None,
+    stale_days: int = 1,
+) -> str | None:
+    """Return a human-readable reason if a digest is stale or from an older schema, else None."""
+    today = as_of or date.today()
+    raw_ver = digest.get("schema_version")
+    schema_ver = raw_ver if isinstance(raw_ver, int) else 1
+    if schema_ver < DIGEST_SCHEMA_VERSION:
+        app_ver = str(digest.get("app_version") or "0.1.x")
+        return f"built with older release ({app_ver}, schema v{schema_ver} → v{DIGEST_SCHEMA_VERSION})"
+
+    raw_date = str(digest.get("date") or "").strip()
+    if stale_days > 0 and raw_date:
+        try:
+            age = (today - date.fromisoformat(raw_date)).days
+            if age >= stale_days:
+                unit = "day" if age == 1 else "days"
+                return f"digest is {age} {unit} old ({raw_date})"
+        except ValueError:
+            pass
+    return None
 
 
 def _corpus_meta(corpus: Corpus) -> dict[str, object]:
@@ -378,6 +405,8 @@ def stage_rank(
 
     digest: dict[str, object] = {
         "date": run_date,
+        "schema_version": DIGEST_SCHEMA_VERSION,
+        "app_version": __version__,
         "engine": spec.label,
         "sources": profile_bundle.get("sources") or ["autodream"],
         "corpus": profile_bundle.get("corpus") or {},
@@ -437,10 +466,16 @@ def run_pipeline(
         import json
 
         cached = json.loads(existing_json.read_text(encoding="utf-8"))
-        cached["markdown"] = existing_md.read_text(encoding="utf-8")
-        cached["cached"] = True
-        notify(f"Using cached digest for {run_date} (pass --force to rebuild).")
-        return cached
+        cached_ver = cached.get("schema_version")
+        if isinstance(cached_ver, int) and cached_ver >= DIGEST_SCHEMA_VERSION:
+            cached["markdown"] = existing_md.read_text(encoding="utf-8")
+            cached["cached"] = True
+            notify(f"Using cached digest for {run_date} (pass --force to rebuild).")
+            return cached
+        notify(
+            f"Cached digest for {run_date} uses older schema "
+            f"(v{cached_ver if isinstance(cached_ver, int) else 1} < v{DIGEST_SCHEMA_VERSION}); rebuilding."
+        )
 
     extract_spec = resolve_engine(config, stage_model=config.extract_model)
     rank_spec = resolve_engine(config, stage_model=config.rank_model)

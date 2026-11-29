@@ -32,8 +32,9 @@ import webbrowser
 
 from .config import Config
 from .github import GitHubClient, clean_readme_excerpt
+from .pipeline import check_digest_freshness, run_pipeline
 from .state import StateStore
-from .tty import INLINE_CODE_RE, strip_ansi, visible_len
+from .tty import INLINE_CODE_RE, StageProgress, strip_ansi, visible_len
 
 RGB = tuple[int, int, int]
 
@@ -279,6 +280,8 @@ class TUIState:
     eval_prompt_text: str = ""
     eval_copied: bool = False
     dismiss_prompt_repo: str | None = None
+    stale_reason: str | None = None
+    refresh_requested: bool = False
     toast_text: str = ""
     toast_color: RGB = (56, 189, 248)
     toast_until: float = 0.0
@@ -619,7 +622,16 @@ def _render_top_bar(state: TUIState, width: int) -> list[str]:
         row2 = slice_ansi_line(row2, 0, width)
 
     rule = gradient_rule(width, (30, 41, 59), (56, 189, 248), phase=state.shimmer_phase, ch="─", shimmer=False)
-    return [pad_to(row1, width), pad_to(row2, width), rule]
+    rows = [pad_to(row1, width), pad_to(row2, width)]
+    if state.stale_reason:
+        notice = (
+            paint(" ⚠ ", fg=(9, 13, 18), bg=(250, 204, 21), bold=True)
+            + paint(f" {state.stale_reason}  ", fg=(250, 204, 21))
+            + paint("press R to refresh", fg=(56, 189, 248), bold=True)
+        )
+        rows.append(pad_to(slice_ansi_line(notice, 0, width), width))
+    rows.append(rule)
+    return rows
 
 
 def _render_footer(state: TUIState, width: int, now: float) -> list[str]:
@@ -1429,6 +1441,7 @@ def _overlay_help(rows: list[str], width: int, height: int) -> list[str]:
         ("v", "Toggle Carousel Deck ↔ Split List"),
         ("f", "Filter by bucket (All/Problem/Interest/Wildcard/Saved)"),
         ("p", "Toggle Profile, Release Radar & Privacy Audit"),
+        ("R", "Refresh digest now (rerun pipeline in place)"),
         ("[ / ]", "Step to older / newer digest date"),
         ("?  or  Esc  or  q", "Close help / back / quit"),
     ]
@@ -1581,6 +1594,10 @@ def handle_key(
             state.show_help = False
             return True
         return True
+
+    if key == "R":
+        state.refresh_requested = True
+        return False
 
     if key in ("q", "ctrl-c"):
         return False
@@ -1840,87 +1857,111 @@ def run_tui(
         print("hubbahubba browse requires an interactive terminal (TTY).", file=sys.stderr)
         return 1
 
-    digests, start_idx = load_all_digests(config.digests_dir, target_date=target_date)
-    if not digests:
-        print(
-            f"No digests found in {config.digests_dir}. Run `hubbahubba run` first.",
-            file=sys.stderr,
-        )
-        return 1
-
     store = StateStore(config.state_dir)
     gh_client = GitHubClient(config)
-    saved = {str(r.get("full_name") or "").lower() for r in store.load_saved() if r.get("full_name")}
-    starred = store.load_starred()
-    dismissed = store.load_dismissed()
-
     motion_env = (os.environ.get("HUBBAHUBBA_MOTION") or "").strip().lower()
     anim_enabled = not no_anim and motion_env not in ("none", "off", "0")
+    pending_toast: tuple[str, RGB] | None = None
 
-    now = time.monotonic()
-    state = TUIState(
-        digests=digests,
-        digest_idx=start_idx,
-        saved_repos=saved,
-        starred_repos=starred,
-        dismissed_repos=dismissed,
-        anim_enabled=anim_enabled,
-        anim_start=now,
-    )
+    while True:
+        digests, start_idx = load_all_digests(config.digests_dir, target_date=target_date)
+        if not digests:
+            print(
+                f"No digests found in {config.digests_dir}. Run `hubbahubba run` first.",
+                file=sys.stderr,
+            )
+            return 1
 
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-    resized = [True]
+        saved = {str(r.get("full_name") or "").lower() for r in store.load_saved() if r.get("full_name")}
+        starred = store.load_starred()
+        dismissed = store.load_dismissed()
 
-    def _on_winch(_sig, _frame) -> None:
-        resized[0] = True
+        now = time.monotonic()
+        stale_reason = (
+            check_digest_freshness(digests[start_idx][1], stale_days=config.stale_days)
+            if start_idx == 0
+            else None
+        )
+        state = TUIState(
+            digests=digests,
+            digest_idx=start_idx,
+            saved_repos=saved,
+            starred_repos=starred,
+            dismissed_repos=dismissed,
+            stale_reason=stale_reason,
+            anim_enabled=anim_enabled,
+            anim_start=now,
+        )
+        if pending_toast:
+            state.set_toast(pending_toast[0], now, color=pending_toast[1], duration=3.0)
+            pending_toast = None
 
-    old_winch = signal.signal(signal.SIGWINCH, _on_winch)
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        resized = [True]
 
-    try:
-        term_tty.setraw(fd)
-        # Alternate screen, hide cursor, enable SGR mouse wheel
-        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
-        sys.stdout.flush()
+        def _on_winch(_sig, _frame) -> None:
+            resized[0] = True
 
-        last_draw = 0.0
-        last_size = (0, 0)
-        while True:
-            now = time.monotonic()
-            in_transition = state.anim_progress(now) < 1.0
-            fps_interval = (1.0 / 32.0) if in_transition else (0.08 if anim_enabled else 0.25)
+        old_winch = signal.signal(signal.SIGWINCH, _on_winch)
 
-            if resized[0] or (now - last_draw) >= fps_interval:
-                if anim_enabled:
-                    state.shimmer_phase = (now * 0.22) % 1.0
-                cols, rows = shutil.get_terminal_size(fallback=(100, 30))
-                size_changed = (cols, rows) != last_size
-                last_size = (cols, rows)
-                frame = render_frame(state, cols, rows, now=now)
-                # Overwrite in place (only clear screen on startup/resize) to prevent flicker
-                # even in terminals that ignore DEC ?2026 synchronized output.
-                clear_seq = "\x1b[2J" if size_changed else ""
-                sys.stdout.write(f"\x1b[?2026h\x1b[H{clear_seq}{frame}\x1b[?2026l")
-                sys.stdout.flush()
-                resized[0] = False
-                last_draw = now
+        try:
+            term_tty.setraw(fd)
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+            sys.stdout.flush()
 
-            key = _read_key(fd, timeout=0.03 if in_transition else 0.08)
-            if key is not None:
-                if not handle_key(
-                    key,
-                    state,
-                    store,
-                    now=time.monotonic(),
-                    starrer=gh_client.star_repository,
-                    inspector=gh_client.fetch_repo_details,
-                ):
-                    break
-                resized[0] = True
-    finally:
-        signal.signal(signal.SIGWINCH, old_winch)
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
-        sys.stdout.flush()
+            last_draw = 0.0
+            last_size = (0, 0)
+            while True:
+                now = time.monotonic()
+                in_transition = state.anim_progress(now) < 1.0
+                fps_interval = (1.0 / 32.0) if in_transition else (0.08 if anim_enabled else 0.25)
 
-    return 0
+                if resized[0] or (now - last_draw) >= fps_interval:
+                    if anim_enabled:
+                        state.shimmer_phase = (now * 0.22) % 1.0
+                    cols, rows = shutil.get_terminal_size(fallback=(100, 30))
+                    size_changed = (cols, rows) != last_size
+                    last_size = (cols, rows)
+                    frame = render_frame(state, cols, rows, now=now)
+                    clear_seq = "\x1b[2J" if size_changed else ""
+                    sys.stdout.write(f"\x1b[?2026h\x1b[H{clear_seq}{frame}\x1b[?2026l")
+                    sys.stdout.flush()
+                    resized[0] = False
+                    last_draw = now
+
+                key = _read_key(fd, timeout=0.03 if in_transition else 0.08)
+                if key is not None:
+                    if not handle_key(
+                        key,
+                        state,
+                        store,
+                        now=time.monotonic(),
+                        starrer=gh_client.star_repository,
+                        inspector=gh_client.fetch_repo_details,
+                    ):
+                        break
+                    resized[0] = True
+        finally:
+            signal.signal(signal.SIGWINCH, old_winch)
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+
+        if not state.refresh_requested:
+            return 0
+
+        # Run a fresh pipeline outside alt-screen so the user sees live stage progress,
+        # then drop right back into the refreshed TUI.
+        progress = StageProgress(sys.stderr)
+        try:
+            refreshed = run_pipeline(
+                config,
+                force=True,
+                on_progress=progress.note,
+                stage_ctx=progress.stage,
+            )
+            target_date = str(refreshed.get("date") or "") or None
+            pending_toast = (f"Refreshed digest for {target_date or 'today'}", (52, 211, 153))
+        except Exception as exc:
+            pending_toast = (f"Refresh failed: {exc}", (248, 113, 113))

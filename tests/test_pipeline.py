@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from hubbahubba.config import load_config
-from hubbahubba.pipeline import run_pipeline
+from hubbahubba.pipeline import check_digest_freshness, run_pipeline
 from tests.test_autodream import build_synthetic_autodream
 from tests.test_github import FakeGitHubClient
 
@@ -70,9 +70,31 @@ class TestPipelineEndToEnd(unittest.TestCase):
             self.assertIn("coolorg/mlx-prefix-router", md_text)
             self.assertIn("blocked by the privacy firewall", md_text)
 
-            # Second run hits idempotency cache.
+            # Second run hits idempotency cache (same schema version).
             cached = run_pipeline(cfg, as_of=today, client=fake_gh)
             self.assertTrue(cached.get("cached"))
+
+            # If cached digest is from an older schema, run_pipeline automatically rebuilds.
+            json_path = data_dir / "digests" / "2026-11-28.json"
+            old_data = json.loads(json_path.read_text(encoding="utf-8"))
+            old_data["schema_version"] = 1
+            json_path.write_text(json.dumps(old_data), encoding="utf-8")
+            rebuilt = run_pipeline(cfg, as_of=today, client=fake_gh)
+            self.assertFalse(rebuilt.get("cached", False))
+            self.assertGreaterEqual(rebuilt.get("schema_version", 0), 2)
+
+    def test_check_digest_freshness_detects_old_schema_and_age(self) -> None:
+        today = date(2026, 11, 29)
+        self.assertIsNone(
+            check_digest_freshness({"date": "2026-11-29", "schema_version": 2}, as_of=today, stale_days=1)
+        )
+        old_schema = check_digest_freshness({"date": "2026-11-29", "schema_version": 1}, as_of=today, stale_days=1)
+        self.assertIsNotNone(old_schema)
+        self.assertIn("older release", old_schema or "")
+
+        stale_age = check_digest_freshness({"date": "2026-11-27", "schema_version": 2}, as_of=today, stale_days=1)
+        self.assertIsNotNone(stale_age)
+        self.assertIn("2 days old", stale_age or "")
 
     def test_cli_dry_run_status_feedback_and_report_script(self) -> None:
         today = date(2026, 11, 28)

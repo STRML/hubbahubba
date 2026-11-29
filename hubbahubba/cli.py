@@ -12,7 +12,14 @@ import sys
 from . import __version__
 from .config import Config, load_config
 from .engine import EngineError, KNOWN_ENGINES, resolve_engine
-from .pipeline import PipelineError, run_pipeline, stage_extract, stage_fetch, stage_rank
+from .pipeline import (
+    PipelineError,
+    check_digest_freshness,
+    run_pipeline,
+    stage_extract,
+    stage_fetch,
+    stage_rank,
+)
 from .render import render_digest_markdown, render_report_script_summary
 from .state import StateStore, write_json_atomic
 from .tty import (
@@ -188,9 +195,71 @@ def _cmd_rank(args: argparse.Namespace) -> int:
     return 0
 
 
+def _maybe_refresh_before_browse(
+    config: Config,
+    *,
+    target_date: str | None,
+    force_refresh: bool,
+    no_prompt: bool,
+) -> str | None:
+    """Prompt or refresh when launching browse if results are missing, stale, or from an older release."""
+    if target_date and not force_refresh:
+        return target_date
+
+    latest_path = _latest_digest_path(config.digests_dir, ext=".json")
+    should_run = force_refresh
+    reason = ""
+
+    if not should_run and not no_prompt and sys.stdin.isatty() and sys.stdout.isatty():
+        if latest_path is None:
+            reason = "No digest found yet."
+            prompt = f"{reason} Run hubbahubba now? [Y/n] "
+            default_yes = True
+        else:
+            try:
+                latest_data = json.loads(latest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                latest_data = {}
+            stale = check_digest_freshness(latest_data, stale_days=config.stale_days)
+            if stale:
+                reason = f"Latest digest ({latest_path.stem}) is {stale}."
+                prompt = f"{reason} Refresh now? [y/N] "
+                default_yes = False
+            else:
+                prompt = ""
+                default_yes = False
+
+        if prompt:
+            s = Style(enabled=should_use_rich(sys.stderr))
+            try:
+                sys.stderr.write(f"{s.bold_yellow('▸')} {prompt}")
+                sys.stderr.flush()
+                answer = sys.stdin.readline().strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = "n"
+            should_run = (answer in ("", "y", "yes")) if default_yes else (answer in ("y", "yes"))
+
+    if should_run:
+        progress = StageProgress(sys.stderr)
+        result = run_pipeline(
+            config,
+            force=True,
+            on_progress=progress.note,
+            stage_ctx=progress.stage,
+        )
+        return str(result.get("date") or "") or target_date
+    return target_date
+
+
 def _cmd_browse(args: argparse.Namespace) -> int:
     config = load_config()
-    return run_tui(config, target_date=args.date, no_anim=args.no_anim)
+    target_date = _maybe_refresh_before_browse(
+        config,
+        target_date=args.date,
+        force_refresh=args.refresh,
+        no_prompt=args.no_prompt,
+    )
+    return run_tui(config, target_date=target_date, no_anim=args.no_anim)
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
@@ -384,6 +453,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Launch the interactive animated card TUI to browse digests",
     )
     p_browse.add_argument("date", nargs="?", help="Optional digest date (YYYY-MM-DD)")
+    p_browse.add_argument("--refresh", action="store_true", help="Refresh today's digest before opening the TUI")
+    p_browse.add_argument("--no-prompt", action="store_true", help="Do not prompt to refresh stale/older digests")
     p_browse.add_argument("--no-anim", action="store_true", help="Disable slide and shimmer animations")
     p_browse.set_defaults(func=_cmd_browse)
 
@@ -495,8 +566,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.command:
         config = load_config()
-        if sys.stdin.isatty() and sys.stdout.isatty() and _latest_digest_path(config.digests_dir, ext=".json"):
-            return run_tui(config)
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            target = _maybe_refresh_before_browse(
+                config,
+                target_date=None,
+                force_refresh=False,
+                no_prompt=False,
+            )
+            if _latest_digest_path(config.digests_dir, ext=".json"):
+                return run_tui(config, target_date=target)
         parser.print_help()
         return 0
     try:

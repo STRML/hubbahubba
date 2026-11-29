@@ -100,6 +100,7 @@ class Config:
     top_n: int = 8
     trending_since: str = "weekly"
     cooldown_days: int = 30
+    stale_days: int = 1
     max_search_queries: int = 8
     max_candidates: int = 40
     fetch_readmes: bool = True
@@ -200,6 +201,7 @@ def load_config(
         top_n=_parse_int(get("HUBBAHUBBA_TOP"), 8, minimum=1),
         trending_since=since,
         cooldown_days=_parse_int(get("HUBBAHUBBA_COOLDOWN_DAYS"), 30, minimum=0),
+        stale_days=_parse_int(get("HUBBAHUBBA_STALE_DAYS"), 1, minimum=0),
         max_search_queries=_parse_int(get("HUBBAHUBBA_MAX_QUERIES"), 8, minimum=1),
         max_candidates=_parse_int(get("HUBBAHUBBA_MAX_CANDIDATES"), 40, minimum=5),
         fetch_readmes=_parse_bool(get("HUBBAHUBBA_FETCH_READMES"), True),
